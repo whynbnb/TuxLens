@@ -1,0 +1,325 @@
+# TuxLens Internals & Extending Guide
+
+**English** · [简体中文](internals.zh-CN.md) · [Features & Usage](features.md) · [README](../README.md)
+
+This document describes how TuxLens is put together: the data flow from `/proc` to the UI, the grouping data model and JSON schema, evaluation semantics, how to add new rule kinds or built-in rules, and how to run the debug screenshot hooks.
+
+## Design principles
+
+1. **Linux only, no shelling out.** Every metric and process attribute comes from `/proc`, `/etc/os-release` or libc calls. There is no `ps`, `top`, `lsof` or helper daemon.
+2. **Grouping logic is UI-independent.** Rules, condition trees, references and evaluation live in `src/model.rs` with no GPUI types, so they can be unit tested and extended in isolation.
+3. **One evaluation engine for everything.** Built-in categories, custom dynamic groups, static groups, group references and rule references all resolve through `GroupEvaluator`.
+4. **Live by construction.** Member counts, rule previews and editor draft previews are recomputed from the latest snapshot, not stored counters.
+5. **Read-only viewer.** TuxLens never signals, kills or reniced processes.
+
+## Project layout
+
+```text
+src/
+  main.rs              Window bootstrap, asset source, icon, key bindings, initial focus
+  model.rs             Domain types, rules, condition tree, built-in rules, evaluator, search, summaries, tests
+  system.rs            Linux collector: /proc parsers, classification, rate deltas, tests
+  store.rs             XDG config path, load/save, sanitization, starter groups, tests
+  text_input.rs        Single-line text input entity (trimmed from GPUI's input example)
+  theme.rs             Palette, fonts, category/group colors
+  widgets.rs           Icons, icon tiles, meters, line charts, dual-line chart, core bars
+  app.rs               Application state, sampler/poller, header, metrics, list, overview, detail panel, shortcuts
+  app/modals.rs        Group editor (condition tree + static member picker), rule library, rule editor, delete confirm, option picker
+assets/icons/*.svg     Embedded icons, tinted through currentColor
+assets/tuxlens*.svg/png App icon
+packaging/             tuxlens.desktop, install.sh
+docs/                  Bilingual manual (this file + features) and screenshots
+```
+
+## Data flow
+
+```text
+/proc ──► Collector::sample(detail_pid) ──► SystemSnapshot ──► mpsc channel ──► UI poller (every 160 ms)
+             ▲                                  │                                  │
+             │ wake channel                     │ latest snapshot only             ▼
+        UI refresh / select ────────────────────┘                     rebuild_view(): memberships,
+                                                                      category counts, search, sorting
+                                                                      history, editor previews
+```
+
+- A background thread named `tuxlens-sampler` owns the stateful `Collector`.
+- Each sample reads system counters, computes deltas against the previous sample, and sends a complete `SystemSnapshot` through an `mpsc` channel.
+- The first sample is sent immediately without rate deltas; a second sample follows after about 280 ms so CPU percentages are populated almost instantly. Later samples run once per second.
+- The UI poller is a GPUI task that wakes every 160 ms, drains the channel and keeps only the newest snapshot. It updates history charts, recomputes all group and category memberships, rebuilds the filtered/sorted row list, and refreshes live previews if a group or rule editor is open.
+- If the UI is paused, incoming snapshots are discarded. The sampler keeps running so its delta counters stay valid; resuming does not produce a spike.
+- Selecting a process stores its PID in a shared `Arc<Mutex<Option<u32>>>` read by the sampler and sends a wake signal. The next sample also reads `smaps_rollup` and counts `/proc/PID/fd` for that process only, avoiding the cost on every process every second.
+- Clicking refresh sends a wake signal; the sampler drains pending wake-ups and samples immediately.
+
+## Linux data sources
+
+| Data | Source |
+| --- | --- |
+| CPU totals and per-core times | `/proc/stat` (`cpu` and `cpuN` lines, user/nice/system/idle/iowait/irq/softirq/steal) |
+| Memory, cache, swap | `/proc/meminfo` (`MemTotal`, `MemAvailable`, `MemFree`, `Buffers`, `Cached`, `SReclaimable`, `Shmem`, `SwapTotal`, `SwapFree`) |
+| Load average | `/proc/loadavg` |
+| Uptime / boot time | `/proc/uptime` |
+| Network throughput | `/proc/net/dev` (all interfaces except `lo`) |
+| Disk throughput | `/proc/diskstats` (physical whole disks only: `sdX`, `vdX`, `hdX`, `xvdX`, `nvmeXnY`, `mmcblkX`; partitions, loop, dm, zram are excluded) |
+| Process stat | `/proc/PID/stat` (comm, state, ppid, tty_nr, utime, stime, nice, threads, starttime, vsize, rss) |
+| Process memory | `/proc/PID/statm` (virtual, resident, shared; private = resident − shared) |
+| Process executable | `/proc/PID/exe` symlink (empty when unreadable) |
+| Command line | `/proc/PID/cmdline` (NUL-separated, joined with spaces) |
+| Owner | owner UID of `/proc/PID`; names resolved from `/etc/passwd` |
+| Cgroup | `/proc/PID/cgroup` (`0::/path` on cgroup v2, first hierarchy path as fallback) |
+| Disk I/O per process | `/proc/PID/io` (`read_bytes`, `write_bytes`; optional) |
+| Selected-process details | `/proc/PID/smaps_rollup` (`Pss`, `SwapPss`) and entry count of `/proc/PID/fd` |
+| Host info | `gethostname` / `/etc/hostname`, `/etc/os-release`, `/proc/sys/kernel/osrelease`, `/proc/cpuinfo` |
+| Clock tick / page size | `sysconf(_SC_CLK_TCK)`, `sysconf(_SC_PAGESIZE)` |
+
+Process CPU percent is computed as `delta_process_ticks / delta_total_cpu_ticks × ncpu × 100`, so 100% equals one fully occupied logical core. PID reuse is detected by comparing `starttime`; a mismatched start time resets deltas. Per-process disk rates divide the byte delta by wall-clock elapsed time between samples.
+
+## Data model & JSON schema
+
+State file: `$XDG_CONFIG_HOME/tuxlens/groups.json` (fallback `~/.config/tuxlens/groups.json`), written atomically via a `.tmp` file and rename.
+
+Top-level document (`PersistedState`):
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `version` | number | Currently `1` |
+| `groups` | array of `ProcessGroup` | Custom groups in sidebar order |
+| `savedRules` | array of `SavedRule` | User-defined rules only; built-ins are compiled in |
+
+`ProcessGroup`:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `id` | UUID string | Unique; first duplicate wins if duplicated in a hand-edited file (load sanitization removes duplicates) |
+| `name` | string | Blank names normalize to `未命名分组` |
+| `icon` | string | One of `bolt`, `code`, `globe`, `cube`, `terminal`, `leaf`, `star`, `layers` |
+| `isDynamic` | bool | `true` = condition tree, `false` = static members |
+| `includeChildren` | bool | Default `true`; includes all descendants of direct matches |
+| `members` | array of `{ id, name, path }` | Used by static groups. `id` is `exe:<absolute path>` or `name:<lowercase name>` |
+| `condition` | `ConditionNode` | Root condition tree; always normalized to a `group` node for dynamic groups |
+
+`ConditionNode` is a flattened object with an `id`, optional `negated` (default `false`), and a tagged `node`:
+
+| `node` | Extra fields | Meaning |
+| --- | --- | --- |
+| `"group"` | `combinator`: `"any"` \| `"all"`, `children`: `ConditionNode[]` | Boolean group |
+| `"rule"` | `rule`: `{ kind, value }` | Direct rule leaf |
+| `"ruleRef"` | `ruleId`: UUID string | Reference to a built-in or user rule |
+| `"groupRef"` | `groupId`: UUID string | Reference to another custom group |
+
+`SavedRule`:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `id` | UUID string | User rules must not reuse a built-in ID (discarded on load) |
+| `name` | string | Display name |
+| `isBuiltin` | bool | Always `false` for persisted rules |
+| `detail` | string | Built-in description; empty for user rules |
+| `content` | `{ "type": "rule", "rule": { kind, value } }` | The only content type the UI creates for user rules |
+| `content` (built-in) | `{ "type": "condition", "condition": ConditionNode }` | Composite built-in definitions such as built-in categories |
+
+### Full example
+
+```jsonc
+// ~/.config/tuxlens/groups.json — excerpt; create groups in the UI first and inspect the file for a complete reference.
+{
+  "version": 1,
+  "groups": [
+    {
+      "id": "b1e6a1f0-1111-4111-8111-111111111111",
+      "name": "容器与高负载应用",
+      "icon": "cube",
+      "isDynamic": true,
+      "includeChildren": true,
+      "members": [],
+      "condition": {
+        "id": "a3c1f1f0-2222-4222-8222-222222222222",
+        "negated": false,
+        "node": "group",
+        "combinator": "any",
+        "children": [
+          {
+            "id": "c0000001-3333-4333-8333-333333333333",
+            "negated": false,
+            "node": "ruleRef",
+            "ruleId": "7475786c-0000-4000-8000-000000000107"
+          },
+          {
+            "id": "c0000002-4444-4444-8444-444444444444",
+            "negated": false,
+            "node": "group",
+            "combinator": "all",
+            "children": [
+              {
+                "id": "c0000003-5555-4555-8555-555555555555",
+                "negated": false,
+                "node": "rule",
+                "rule": { "kind": "processKind", "value": "desktop" }
+              },
+              {
+                "id": "c0000004-6666-4666-8666-666666666666",
+                "negated": true,
+                "node": "rule",
+                "rule": { "kind": "nameContains", "value": "kwin" }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "savedRules": [
+    {
+      "id": "d0000001-7777-4777-8777-777777777777",
+      "name": "Firefox 家族",
+      "isBuiltin": false,
+      "detail": "",
+      "content": {
+        "type": "rule",
+        "rule": { "kind": "namePattern", "value": "*firefox*" }
+      }
+    }
+  ]
+}
+```
+
+In this example, the group means: *container processes OR desktop processes whose name does not contain `kwin`*. The rule ID `7475786c-0000-4000-8000-000000000107` is the built-in **容器内进程 (Container Processes)** rule. After manual edits, restart TuxLens; the UI picks up the file on the next launch.
+
+### Load sanitization and starter data
+
+- If `groups.json` does not exist, four starter groups are built in memory (see [Features § Persistence](features.md#10-persistence)). They are not written until the first save.
+- On load, groups are normalized (root condition wrapped in a `group` node if needed, blank name filled, blank icon defaulted). Duplicate group IDs and duplicate rule IDs are dropped.
+- Any user rule whose ID collides with a built-in ID is dropped; built-ins always win.
+- Corrupt JSON is logged and left untouched; TuxLens continues with empty in-memory groups and rules.
+
+## Evaluation semantics
+
+The reference implementation is `GroupEvaluator` in `src/model.rs`.
+
+1. **Direct rule leaf** — evaluated by `rule_matches(&ProcessInfo, &GroupRule)`. A rule that requires a value but has a blank value is *vacuous*.
+2. **Vacuous conditions** — inside a condition group, vacuous children are filtered out before combining. A rule is vacuous when it requires a value and its trimmed value is empty. A `ruleRef` is vacuous if the rule is missing, its rule is vacuous, or its condition is vacuous (with a visited-rule guard). A `groupRef` is vacuous if the referenced group does not exist (even if negated). A `group` is vacuous if all its children are vacuous. A missing or vacuous rule/group reference can therefore never turn a negated node into “match everything”.
+3. **Condition group** — after filtering vacuous children, `any` is true if at least one valid child is true, `all` is true if every valid child is true. If no valid children remain, the group is false **and its own negation is ignored** (negating an empty group still matches nothing).
+4. **Negation** — a non-empty node negates its combined result. Leaf negation and group negation use the same `negated` flag.
+5. **Rule references** — resolved live from `builtin_rules() + user rules`. A visited-rule set breaks cycles between referenced composite rules (a cycle evaluates to false).
+6. **Group references** — `membership(groupId)` is resolved recursively with a visited-group set. Re-entering a group that is currently being computed returns the empty set, which breaks direct and indirect cycles. Cached memberships are reused within one evaluation pass.
+7. **Direct membership** – dynamic groups match every process whose direct evaluation is true. Static groups match a process when any of its identity keys (`exe:<path>` and/or `name:<lowercase>`) equals a member ID.
+8. **Descendant expansion** — if `includeChildren` is true, the direct PID set is expanded breadth-first through the snapshot's PPID→children map for both dynamic and static groups.
+9. **Explicit exclusion** — only negative conditions that mean “not this” at the top level count as hard exclusions:
+   - the root node itself, if negated (using the positive form of the root);
+   - negated children of an `all` group, recursively.
+   A negated child of an `any` group is normal positive inclusion (`A OR NOT B`) and is not a hard exclusion. The final membership is `expanded_direct_matches − excluded`, so an excluded process is removed even if it would have been pulled in as a descendant.
+10. **Built-in categories** — one synthetic group is created per built-in category, keyed by the category's built-in rule ID and using that rule's condition. The same `GroupEvaluator` computes their memberships; they never expand descendants.
+11. **Adding a process to a dynamic group** (`ProcessGroup::add_process`):
+    - the new leaf is `名称包含 <process name>` (or `可执行路径包含 <exe>` if the name is blank);
+    - if the root is non-negated and uses `any`, a duplicate non-negated direct leaf returns `false`; otherwise the leaf is appended;
+    - if the root is `all` or is negated, the old tree and the new leaf are wrapped in a new non-negated `any` group, regardless of duplicate text inside the old tree, guaranteeing the process matches afterwards;
+    - for static groups, the process's executable identity is appended if not already present.
+
+### Complexity
+
+For each snapshot, every group's membership is evaluated once and cached. Each rule tree traversal is linear in the number of nodes per process, and descendant expansion is linear in processes. With a few dozen groups and a few hundred processes this is comfortably under a millisecond-scale recomputation budget alongside the once-per-second `/proc` scan; the UI never computes memberships during painting.
+
+## Built-in rule catalog and IDs
+
+IDs are generated from `Uuid::from_u128(0x7475786c_0000_4000_8000_000000000000 + index)` and must never change once published, because saved groups reference them.
+
+| Index | Hex suffix | Constant | Rule |
+| --- | --- | --- | --- |
+| 1 | `…0001` | `RULE_CAT_SYSTEM` | 系统核心 (composite) |
+| 2 | `…0002` | `RULE_CAT_DESKTOP` | 桌面应用 (composite) |
+| 3 | `…0003` | `RULE_CAT_SERVICE` | 用户服务 (composite) |
+| 4 | `…0004` | `RULE_CAT_OTHER` | 其他进程 (composite) |
+| 0x101 | `…0101` | `RULE_KERNEL` | 内核线程 |
+| 0x102 | `…0102` | `RULE_SYSTEM` | 系统服务 |
+| 0x103 | `…0103` | `RULE_DESKTOP` | 桌面应用进程 |
+| 0x104 | `…0104` | `RULE_SERVICE` | 用户后台服务 |
+| 0x105 | `…0105` | `RULE_OTHER` | 终端与其他进程 |
+| 0x106 | `…0106` | `RULE_FLATPAK` | Flatpak 应用 |
+| 0x107 | `…0107` | `RULE_CONTAINER` | 容器内进程 |
+| 0x108 | `…0108` | `RULE_SYSTEMD` | systemd 服务 |
+| 0x109 | `…0109` | `RULE_TTY` | 终端会话 |
+| 0x10a | `…010a` | `RULE_PATH_EMPTY` | 无可执行路径 |
+| 0x10b | `…010b` | `RULE_HIGH_CPU` | 高 CPU 占用 (≥ 10%) |
+| 0x10c | `…010c` | `RULE_HIGH_MEM` | 大内存占用 (≥ 1024 MB) |
+| 0x10d | `…010d` | `RULE_MANY_THREADS` | 多线程进程 (≥ 16) |
+
+All IDs share the prefix `7475786c-0000-4000-8000-000000000` followed by the four-digit suffix in the table (for example `7475786c-0000-4000-8000-000000000107`). The full names and meanings are listed in [Features § Built-in rule reference](features.md#7-built-in-rule-reference-17).
+
+## Extending TuxLens
+
+### Adding a new rule kind
+
+Suppose you want to add a rule like “listening on TCP port” (`Listening`).
+
+1. **Model enum and registry** — in `src/model.rs`:
+   - add `Listening` to `RuleKind` and `RuleKind::ALL` (this drives picker order);
+   - add arms in `RuleKind::id` (`"listening"`), `group` (“Linux 特性”), `title`, `description`, `value_mode` (`ValueMode::Number`), `placeholder` and `default_value`;
+   - add a description arm in `describe_rule` if the generic numeric description is not clear enough.
+2. **Matcher** — add a branch in `rule_matches(process, rule)`.
+3. **UI decoration** — in `src/app/modals.rs`, add arms to `rule_kind_icon` and `rule_kind_color`. This only affects the editor and pickers.
+4. **Data, if needed** — if the rule needs a new process attribute, add the field to `ProcessInfo` in `src/model.rs`, fill it in `Collector::read_process` in `src/system.rs` (for example from `/proc/net/tcp*` + `/proc/PID/fd`), update test fixtures in `model::tests::proc` and `system::tests`, and read it in the new matcher branch.
+5. **Tests** — extend `every_rule_kind_matches_expected_process_fields` with positive and negative assertions, plus any parser tests for new data sources. Run `cargo test` and `cargo check` (the project keeps both warning-free).
+
+No changes are needed in the condition tree, evaluator, JSON schema, group editor, or picker: those are generic over `RuleKind`. You can confirm this by checking that `RuleKind` is only exhaustively matched in `rule_kind_icon`, `rule_kind_color`, and the model methods listed above.
+
+### Adding a built-in rule
+
+In `src/model.rs::builtin_rules()`:
+
+- add a `leaf_builtin(id, name, detail, kind, value)` for a single-condition rule, or a `builtin_rule(id, name, detail, SavedRuleContent::Condition { condition })` for a composite rule;
+- add a new stable constant using the next unused index (for example `0x10e`) and update the table above;
+- if it should be selectable as a built-in category, also add the category to `ProcessCategory` / `ProcessCategory::ALL`, `category_rule_id`, `category_condition`, the built-in categories, the sidebar, and the group overview.
+
+### Adding a new category for end users
+
+No code is required: create a group in the UI, combine conditions, save. For manual JSON editing, copy the group structure from the example above and restart TuxLens. A group ID only needs to be a valid unique UUID; node IDs only need to be unique within their tree.
+
+### Starter groups
+
+`starter_groups()` in `src/model.rs` builds the in-memory examples used when no state file exists. Edit it to change what new users see. Existing users are unaffected because their file already exists.
+
+## Development & screenshots
+
+```bash
+cargo run                     # debug build
+cargo test                    # 28 unit tests
+cargo check                   # warning-free
+cargo build --release         # optimized binary at target/release/tuxlens
+./packaging/install.sh        # build + install for the current user
+```
+
+Test suites cover wildcard matching, descendant expansion, hard exclusions, `any`-negation inclusion, group references and cycles, rule-library references and live updates, built-in categories, static groups, process-adding semantics (including duplicate leaves under negated roots), empty/negated groups, dangling references, search syntax and size parsing, JSON round-trips including camelCase node reference fields, persistence sanitization, `/proc` stat parsing, CPU delta math, disk filtering, classification examples and meminfo parsing.
+
+### Debug demo hooks
+
+Debug builds (`debug_assertions`) support `TUXLENS_DEMO` to open a specific UI state at startup and to add in-memory demo rules/groups for screenshots. Release builds compile this code out (`strings target/release/tuxlens | grep TUXLENS_DEMO` is empty).
+
+| Value | Effect |
+| --- | --- |
+| `overview` | Open the group overview page with the detail panel closed |
+| `edit-group` | Add an in-memory nested group “桌面重负载” (desktop-only or high-CPU-not-kwin or Firefox rule reference) and open its editor |
+| `picker` | Open that editor and its condition-kind picker |
+| `new-group` | Open an empty new dynamic group editor |
+| `new-static` | Open the group editor switched to static members |
+| `delete` | Open the delete confirmation for the first group |
+| `rule-library` | Add two in-memory sample rules and open the rule library |
+| `edit-rule` | Add the sample rules and open the editor for “Firefox 家族” |
+| `new-rule` | Add the sample rules and open a blank rule editor |
+| `select` | Select the best-matching running process after the first snapshot (see below) |
+
+`select` pairs with `TUXLENS_SELECT=<substring>` (default `firefox`) to choose the non-kernel process with the largest RSS whose name contains the substring, and with `TUXLENS_DEMO_SCROLL=<pixels>` to scroll the detail panel for screenshots. Demo data is never saved automatically; saving from a demo editor would persist it, so use a temporary `XDG_CONFIG_HOME` when experimenting.
+
+The screenshots in `docs/` were produced with these hooks on KDE Wayland at 175% scaling, cropped to the application window. Because the UI is currently Chinese-only, the screenshots show Chinese labels in both language versions of the manual.
+
+## Design decisions and limitations
+
+- **Why keep sampling while paused?** Pausing only freezes the view. The sampler keeps reading `/proc` so its previous tick/byte counters stay close to the current time; otherwise CPU and I/O deltas after a long pause would be averaged over the entire paused interval.
+- **Why PSS/FD only for the selected process?** `smaps_rollup` and `/proc/PID/fd` are relatively expensive and often restricted; doing them for hundreds of processes every second is wasteful and noisy. The detail panel samples the selected PID on the next wake-up.
+- **Why `read_bytes` / `write_bytes`?** They reflect actual storage I/O rather than page-cache reads, matching what a user expects from “disk I/O” for a process. They may be unavailable for processes owned by other users.
+- **Why heuristic process kinds?** Linux has no universal “GUI app” flag. systemd cgroup scopes and controlling terminals provide a useful cross-desktop signal. The kind is deliberately just a rule value, so users can override it with direct rules.
+- **Why are dangling references vacuous?** Treating a missing group reference as an explicit condition would let `NOT (deleted group)` match every process after a deletion. Making missing references vacuous keeps deletions predictable and surfaces invalid nodes in summaries as “已失效的分组引用”.
+- **Why no composite user rules in the UI?** The data model supports `SavedRuleContent::Condition` (used by built-in categories), and group references already provide reusable boolean trees without a second nesting mechanism. A future UI could expose composite user rules without changing the schema.
+- **UI language** — the application is Simplified Chinese only for now; documentation is maintained in English and Chinese. There is no i18n layer in the app yet.
+
+## License
+
+MIT

@@ -1,0 +1,296 @@
+# TuxLens Features & Usage Guide
+
+**English** · [简体中文](features.zh-CN.md) · [README](../README.md)
+
+This is the complete user guide for TuxLens: what every screen does, how to build custom groups, how the rule library works, and how to query processes.
+
+> **UI language note:** the application UI is currently **Simplified Chinese only**. The documentation is maintained in English and Chinese; menu names in this guide show the Chinese label with an English gloss, e.g. **自定义分组 (Custom Groups)**. Localizing the application itself is intentionally out of scope for now.
+
+## Screenshots
+
+| Group overview | Group editor | Rule library |
+| --- | --- | --- |
+| ![Group overview](overview.png) | ![Group editor](editor.png) | ![Rule library](rules.png) |
+
+> Screenshots are captured from debug builds with demo data (`TUXLENS_DEMO=...`, see [Internals § Development & screenshots](internals.md#development--screenshots)). Release builds do not contain these hooks and never write demo data automatically.
+
+## At a glance
+
+| Area | What you get |
+| --- | --- |
+| **System strip** | CPU (total, user/system split, per-core activity bars, trend), memory (used / cached / progress + trend-free legend), network throughput (RX/TX trend), load average and disk I/O |
+| **Process list** | Live rows sorted by CPU, memory, name, kind, threads, PID or user; CPU%, RSS, thread count, PID, user and kind badge; filter/search; pause and refresh |
+| **Process details** | Identity, cgroup, command line, executable, parent PID, start time, nice/state, controlling terminal, open FD count, RSS / PSS / private / shared / virtual / swap breakdown, CPU and memory trend |
+| **Custom groups** | Nested `AND / OR / NOT` condition tree, 19 Linux-native rule kinds, rule-library references, group references, static members, include-descendants, live preview |
+| **Rule library** | 17 read-only built-in rules plus user-defined named rules; referenced rules update every group at once |
+| **Built-in categories** | System Core, Desktop Apps, User Services, Other Processes — evaluated by the same group engine |
+| **Group overview** | Per-category and per-group process counts, CPU / memory totals, condition summary, top processes, one-click jump into the filtered list |
+| **Persistence** | Groups and the rule library live in `~/.config/tuxlens/groups.json` |
+
+## 1. System overview strip
+
+Four metric cards sit under the window header and refresh every second:
+
+- **CPU** — total utilization, logical core count, user/system split, a 48-sample trend line, and one tiny vertical bar per logical core (bars turn amber above 55% and rose above 85%). `100%` means one logical core is saturated; multi-threaded processes can exceed 100%.
+- **Memory** — used percentage, `used / total`, a segmented bar (used, cache, remaining), and a legend for used and cached memory. Used memory is `MemTotal - MemAvailable`; cached memory is `buffers + cached + sreclaimable - shmem`.
+- **Network throughput** — receive / transmit rates summed over all non-loopback interfaces, plus a two-line history chart.
+- **Load & disk** — 1-minute load average with 5/15-minute values, a load trend line, and aggregated disk read/write rates across physical whole disks.
+
+All data is read directly from `/proc` (`/proc/stat`, `/proc/meminfo`, `/proc/loadavg`, `/proc/net/dev`, `/proc/diskstats`). No external commands are executed.
+
+## 2. Process list
+
+- Rows are sorted by CPU descending by default. Click a column header to sort; click again to reverse. The active column shows an arrow.
+- Columns: **进程名称 / 可执行路径 (Process name / executable path)**, **类型 (Kind)**, **CPU**, **内存 (Memory / RSS)**, **线程 (Threads)**, **PID**, **用户 (User)**.
+- Each row shows a category-tinted icon tile, the process name, the executable path (or command line / `[kernel]`), a short kind badge, a CPU bar, memory, threads, PID and user.
+- Click a row to select it. The right-hand detail panel opens automatically if it was closed.
+- The toolbar above the table shows:
+  - the number of visible processes and total process count;
+  - an active filter chip for the current category or custom group (with edit and clear buttons for groups);
+  - search syntax errors in red;
+  - live refresh state (`实时 · N 秒前更新`, or `已暂停` when paused);
+  - a **详情 (Details)** toggle for the right-hand panel.
+- Use the **列表 / 分组 (List / Groups)** switch in the header to move between the process table and the group overview.
+- The pause button in the header freezes UI updates without stopping background sampling; the refresh button requests an immediate sample.
+
+### Search syntax
+
+The search field accepts plain text (matched against name, executable path, command line, user and PID) and space-separated AND conditions:
+
+| Syntax | Meaning |
+| --- | --- |
+| `firefox` | Plain text contains `firefox` (case-insensitive) |
+| `cpu>5`, `cpu>=10`, `cpu!=0` | CPU percent (100% = one core saturated) |
+| `mem>500MB`, `mem>=1GB`, `mem>800` | RSS memory; a bare number means MB |
+| `threads>20`, `pid<1000`, `pid=4973`, `nice<0` | Threads / PID / nice value |
+| `user=root`, `user:why` | Exact user name |
+| `name:chrome`, `path:/opt/`, `cmd:--type=` | Substring match on name / executable path / command line |
+| `kind:desktop` | Process kind: `kernel`, `system`, `desktop`, `service`, `other` |
+| `state:R` | Single-letter state from `/proc/PID/stat` |
+| `pid:1234` | Exact PID |
+| `re:web co`, `/^kworker/` | Case-insensitive regular expression over name, executable, command line, user and PID |
+
+Invalid queries (bad number, bad size, bad regex) show an inline error in the toolbar and do not blank the list. `Esc` clears the search field when no overlay is open.
+
+## 3. Process detail panel
+
+The detail panel sits on the right and can be closed with its **×** button or the toolbar's **详情 (Details)** toggle. Clicking any process reopens it.
+
+When no process is selected, it shows a short hint and a tip about group references. With a selection it shows:
+
+- **Identity** — tinted icon, name, kind badge, PID, executable path.
+- **Quick stats** — CPU%, RSS with virtual memory, nice and state, disk read+write rate.
+- **Recent trend** — CPU% and memory (MB) history collected while the process stays selected (up to 40 samples).
+- **Identity & ownership** — parent PID, user and UID, state, start time, controlling terminal, open file descriptor count.
+- **Memory breakdown** — segmented private/shared bar plus RSS, PSS, private, shared, virtual and swap figures. PSS, swap and FD count are sampled for the selected process via `smaps_rollup` and `/proc/PID/fd`; they may be unavailable for processes owned by other users.
+- **Command line & cgroup** — full command line and cgroup path in monospace blocks.
+- **Add to custom group** — every custom group with one of:
+  - **已匹配 (Matched)** — the process is already a member (directly, via descendants, or via a group reference);
+  - **加入 (Add)** — adds the process to that group;
+  - **新建并加入 (New group & add)** — opens the group editor prefilled with a rule that matches this process.
+
+### What “Add” does
+
+- **Dynamic group:** appends a `名称包含` (name contains) rule for the process name. If the root is `满足全部 (AND)` or is negated, the editor wraps the old tree and the new leaf in a non-negated `满足任一 (OR)` group so the process is guaranteed to match. If the process's name is empty, `可执行路径包含` is used instead.
+- **Static group:** adds the process's executable identity (`exe:<path>`, or `name:<lowercase name>` when the path is unavailable). Adding the same identity twice is a no-op.
+
+## 4. Custom groups
+
+Custom groups are the centrepiece of TuxLens.
+
+### 4.1 Creating a dynamic group
+
+1. Click **＋** beside **自定义分组 (Custom Groups)** in the sidebar, or **新建分组 (New Group)** on the group overview page.
+2. Enter a name, optionally pick an icon (bolt, code, globe, cube, terminal, leaf, star, layers), and keep **动态规则 (Dynamic rules)** selected.
+3. Build the condition tree:
+   - **＋ 条件 (Condition)** adds a rule leaf at the current group level. Its type defaults to `名称包含`; click the type button to choose another kind.
+   - **＋ 条件组 (Condition Group)** adds a nested group. Each group toggles between **满足任一 OR** and **满足全部 AND**.
+   - **非 / 取反 (NOT / Negate)** negates a single leaf or an entire group.
+   - **引用规则 (Reference Rule)** (available at the root and in empty groups) inserts a rule-library reference; arbitrary nodes can also be switched to a rule reference with **更换 (Change)**.
+   - **引用分组 (Reference Group)** adds a reference to another custom group. The referenced group's members update live. The group being edited is excluded from the picker to prevent trivial self-reference; indirect cycles are still handled safely by the evaluator.
+   - The trash icon removes a leaf or nested group.
+4. Toggle **包含子进程 (Include descendants)** if needed (on by default).
+5. Watch the **实时预览 (Live preview)** strip: it shows the hit count and up to four example process names for the current draft, and updates as you edit and as new snapshots arrive.
+6. Click **创建分组 / 保存修改 (Create / Save)**. The editor closes, the new/updated group is selected, and the list is filtered to it.
+
+The editor supports up to four nested group levels. The JSON format itself has no depth limit. Saving a group with no valid conditions is allowed; it simply matches zero processes until you add conditions.
+
+#### Example
+
+```text
+满足全部 (AND)
+├── 进程类型 = 桌面应用          (Process kind = Desktop app)
+├── 非：名称包含 "kwin"          (NOT name contains "kwin" — hard exclusion)
+└── 满足任一 (OR)
+    ├── 内存占用 ≥ 200 MB        (Memory ≥ 200 MB)
+    └── CPU 占用 ≥ 2.5%          (CPU ≥ 2.5%)
+```
+
+Explicit `NOT` nodes at the root, or under an `AND` group, form a **hard exclusion** set that wins over “include descendants”. A `NOT` under an `OR` group is ordinary positive inclusion (`A OR NOT B`) and does not hard-exclude.
+
+### 4.2 Rule library
+
+Open the **规则库 (Rule Library)** card in the sidebar.
+
+- **内置规则 (Built-in rules, 17, read-only):** shared with the built-in categories. They can be referenced from any condition tree, but cannot be edited or deleted.
+- **我的规则 (My rules):** named rules you create, edit or delete.
+  - **新建规则 (New Rule):** enter a name, choose a condition type, fill in the value (or pick a choice chip), and check the live **当前快照预览 (current snapshot preview)** showing how many processes match right now.
+  - **Edit** updates the rule; every group that references it is recomputed immediately.
+  - **Delete** is refused while any custom group references the rule.
+  - A blank name falls back to a short description of the rule.
+  - Values are validated: UID and thread thresholds must be non-negative integers; CPU and memory thresholds must be non-negative numbers; non-value rules need no value.
+
+### 4.3 Referencing rules and groups
+
+Inside the editor, any leaf can become one of:
+
+- a **direct rule** (`name contains`, `memory ≥`, ...);
+- a **rule reference** (`引用规则库`): the leaf shows the rule name and its summary; built-in references carry a lock icon; **更换 (Change)** opens the rule picker;
+- a **group reference** (`引用分组`): the leaf shows the referenced group's icon, name and summary; members are resolved live.
+
+References are resolved on every evaluation, so there is no copy to keep in sync. A reference to a deleted rule or group becomes an invalid (vacuous) condition: it is ignored in an `OR` group, makes an `AND` group unsatisfiable, and **never** matches everything even when negated.
+
+### 4.4 Static groups
+
+Switch the editor's type toggle to **静态成员 (Static members)**:
+
+- Search the current snapshot by process name or path and tick processes. Members are stored by executable identity, not by PID, so they remain valid across restarts.
+- Members whose executable is not running right now stay at the top of the list with a **当前未运行 (Not running)** badge so they can be unticked and removed.
+- **包含子进程 (Include descendants)** applies to static groups as well.
+- Adding a process from the detail panel appends it to the static member list.
+
+### 4.5 Editing and deleting groups
+
+- Hover a group row in the sidebar to reveal **edit** and **delete** icons.
+- On the **分组 (Groups)** overview page, each card has the same edit/delete buttons, plus **查看 N 个进程 (View N processes)**.
+- Deleting a group asks for confirmation and never touches system processes. If the deleted group was selected, the list switches back to all processes. Groups that referenced it keep an invalid reference until you edit them.
+
+## 5. Group overview
+
+The **分组 (Groups)** tab in the header opens an analytical page with:
+
+- **Built-in category tiles** — process count, CPU% sum, memory sum and a share bar for each of the four categories; click a tile to jump to that filtered list.
+- **Custom group cards** — icon, name, type/descendant/leaf count/reference count, a readable condition summary, process/CPU/memory totals, up to three top processes by CPU and memory, and **查看 N 个进程** to jump to the list.
+- A **新建分组 (New Group)** tile at the end of the grid.
+
+The header title changes to **分组总览 (Group Overview)** while this page is shown.
+
+## 6. Built-in categories and process kinds
+
+Sidebar categories, overview tiles and custom groups share the same evaluator. The four built-in category rules (all read-only) are:
+
+| Category (sidebar label) | Built from |
+| --- | --- |
+| **系统核心 (System Core)** | `内核线程` OR `系统服务` |
+| **桌面应用 (Desktop Apps)** | `桌面应用进程` |
+| **用户服务 (User Services)** | `用户后台服务` |
+| **其他进程 (Other Processes)** | `终端与其他进程` |
+
+Process kinds are derived heuristically from `/proc` and cgroup information:
+
+| Kind | Heuristic |
+| --- | --- |
+| `kernel` (内核线程) | PID 2 / descendants of kthreadd with no command line and no executable path |
+| `system` (系统服务) | cgroup in `init.scope` / `system.slice` outside `user.slice` |
+| `desktop` (桌面应用) | cgroup in `app.slice`, `session.slice`, `app-*.scope`, Flatpak or Snap scopes, with no controlling terminal; no-terminal processes under `/app`, `/opt`, `/snap` as fallback |
+| `service` (用户服务) | remaining daemons in `user.slice` / `user@UID.service` |
+| `other` (其他进程) | processes with a controlling terminal (shells, terminal editors, CLI tools) and other fallbacks |
+
+These heuristics depend on how a desktop environment launches processes. Use rules such as `Cgroup 包含`, `拥有控制终端`, `可执行路径前缀` or `运行用户` to refine classification in your own groups. The fast search filter `kind:...` always agrees with this table.
+
+## 7. Built-in rule reference (17)
+
+The rule library is compiled into the binary. IDs are stable and may be referenced from hand-edited JSON.
+
+| Rule | ID | Type | Meaning |
+| --- | --- | --- | --- |
+| 系统核心 (System Core) | `7475786c-0000-4000-8000-000000000001` | composite | Any of `内核线程`, `系统服务` |
+| 桌面应用 (Desktop Apps) | `7475786c-0000-4000-8000-000000000002` | composite | Refers to `桌面应用进程` |
+| 用户服务 (User Services) | `7475786c-0000-4000-8000-000000000003` | composite | Refers to `用户后台服务` |
+| 其他进程 (Other Processes) | `7475786c-0000-4000-8000-000000000004` | composite | Refers to `终端与其他进程` |
+| 内核线程 (Kernel Threads) | `7475786c-0000-4000-8000-000000000101` | rule | `ProcessKind = kernel` |
+| 系统服务 (System Services) | `7475786c-0000-4000-8000-000000000102` | rule | `ProcessKind = system` |
+| 桌面应用进程 (Desktop App Processes) | `7475786c-0000-4000-8000-000000000103` | rule | `ProcessKind = desktop` |
+| 用户后台服务 (User Background Services) | `7475786c-0000-4000-8000-000000000104` | rule | `ProcessKind = service` |
+| 终端与其他进程 (Terminal & Other) | `7475786c-0000-4000-8000-000000000105` | rule | `ProcessKind = other` |
+| Flatpak 应用 (Flatpak Apps) | `7475786c-0000-4000-8000-000000000106` | rule | Flatpak sandbox detection |
+| 容器内进程 (Container Processes) | `7475786c-0000-4000-8000-000000000107` | rule | Docker / Podman / Kubernetes / LXC / containerd cgroups |
+| systemd 服务 (systemd Units) | `7475786c-0000-4000-8000-000000000108` | rule | cgroup contains `.service` |
+| 终端会话 (Terminal Sessions) | `7475786c-0000-4000-8000-000000000109` | rule | Process has a controlling terminal |
+| 无可执行路径 (No Executable Path) | `7475786c-0000-4000-8000-00000000010a` | rule | `/proc/PID/exe` is unreadable/empty |
+| 高 CPU 占用 (High CPU) | `7475786c-0000-4000-8000-00000000010b` | rule | `CPU ≥ 10%` |
+| 大内存占用 (High Memory) | `7475786c-0000-4000-8000-00000000010c` | rule | `RSS ≥ 1024 MB` |
+| 多线程进程 (Multi-threaded) | `7475786c-0000-4000-8000-00000000010d` | rule | `Threads ≥ 16` |
+
+## 8. Rule kinds (19)
+
+All direct rules, user rules and built-in leaves use one of these kinds. JSON identifiers are shown in parentheses.
+
+| Rule kind (JSON `kind`) | Value | Matches when |
+| --- | --- | --- |
+| 名称包含 `nameContains` | Text | Process name contains the text (case-insensitive) |
+| 名称精确匹配 `nameExact` | Text | Process name equals the text (case-insensitive) |
+| 名称通配符 `namePattern` | Text | Wildcard match; `*` = any run, `?` = one character (case-insensitive) |
+| 命令行包含 `cmdlineContains` | Text | Full command line contains the text |
+| 进程类型 `processKind` | Choice: `kernel`, `system`, `desktop`, `service`, `other` | Process kind equals the choice |
+| 进程状态 `state` | Choice: `R`, `S`, `D`, `T`, `Z`, `I` | `/proc/PID/stat` state equals the letter |
+| 可执行路径包含 `pathContains` | Text | Executable path contains the text |
+| 可执行路径前缀 `pathPrefix` | Text | Executable path starts with the text |
+| 无可执行路径 `pathEmpty` | none | Executable path is empty (often kernel threads or permission denied) |
+| 运行用户 `user` | Text | User name equals the text (case-insensitive) |
+| UID `uid` | Integer | Real UID equals the value |
+| Cgroup 包含 `cgroupContains` | Text | cgroup path contains the text (case-insensitive) |
+| 拥有控制终端 `hasTty` | none | Process has a controlling terminal (`tty_nr != 0`) |
+| Flatpak 应用 `flatpak` | none | Executable under `/app/`, or cgroup/command line mentions Flatpak |
+| 容器内进程 `container` | none | cgroup contains docker, libpod, kubepods, containerd, lxc, podman or machine.slice |
+| systemd 服务单元 `systemdService` | none | cgroup contains `.service` |
+| CPU 占用 ≥ (%) `cpuAtLeast` | Number | Current CPU% ≥ value |
+| 内存占用 ≥ (MB) `memAtLeastMb` | Number | Current RSS (MB) ≥ value |
+| 线程数 ≥ `threadsAtLeast` | Number | Thread count ≥ value |
+
+Empty values on value-requiring rules are treated as vacuous and ignored inside condition groups.
+
+## 9. Sidebar, header and keyboard shortcuts
+
+| Location | Action |
+| --- | --- |
+| Sidebar **全部进程 (All Processes)** | Show all processes |
+| Sidebar built-in categories | Filter to that built-in category |
+| Sidebar custom group row | Select the group and filter the list; hover for edit/delete |
+| Sidebar **＋ 新建分组 (New Group)** | Open the group editor for a new dynamic group |
+| Sidebar **规则库 (Rule Library)** card | Open the rule library |
+| Header search box | Type plain text or query conditions; **×** clears it |
+| Header **列表 / 分组 (List / Groups)** | Switch between the process table and the group overview |
+| Header pause button | Freeze / resume live UI updates |
+| Header refresh button | Request an immediate sample |
+| Table header | Click to sort, click again to reverse |
+| Process row | Select and show details |
+| Detail panel **×** / toolbar **详情 (Details)** | Close or reopen the detail panel |
+| Group editor | **取消 / 创建分组 / 保存修改**; click the icon button to pick an icon; top-right type switch toggles dynamic/static |
+| Rule library | **＋ 新建规则**; pencil/trash on user rules |
+| Option picker | Click an option, type in the filter box, or press `Esc` / the **×** button |
+| Keyboard | `Ctrl+F` focus search; `Ctrl+N` new group; `Esc` close picker / modal, or clear search; `Enter` saves from group name and rule editor inputs; inputs support standard `Ctrl+A/C/V/X`, arrow keys, Home/End and Backspace/Delete |
+
+When an option picker is open, the editor behind it is kept in memory but temporarily hidden; choosing an option or closing the picker returns to the editor with the previous state intact.
+
+## 10. Persistence
+
+- State file: `$XDG_CONFIG_HOME/tuxlens/groups.json`, falling back to `~/.config/tuxlens/groups.json`.
+- First launch (no file) loads four editable starter groups: **资源大户 (Resource Hogs)** — CPU ≥ 5% OR memory ≥ 512 MB; **终端与命令行 (Terminals & CLI)** — has a TTY OR kind = other; **浏览器 (Browsers)** — name contains firefox / chrome / chromium / brave / vivaldi / opera / zen; **容器与虚拟化 (Containers & Virtualization)** — container process OR cgroup contains libvirt OR name contains qemu. They are written to disk on the first save.
+- Saves are atomic (write temp file, then rename).
+- Built-in rules are compiled in and never stored. On load, duplicate group/rule IDs and user rules that try to shadow built-in IDs are discarded.
+- A corrupt JSON file is left untouched and reported in the log; TuxLens starts with empty groups and rules in memory.
+- The JSON schema, evaluation semantics and manual-editing examples are in [Internals](internals.md#data-model--json-schema).
+
+## 11. Known limitations
+
+- Read-only viewer: there are no kill / signal / reniced / freeze actions, by design.
+- Processes owned by other users may not expose `exe`, `io`, `smaps_rollup` or `fd`; the UI shows an empty path, “正在采样…” for PSS or “无权限读取” for FDs. CPU and RSS remain available.
+- CPU percentages use one core = 100% (unlike default `top`, which normalizes across all cores); memory uses RSS in the list and adds PSS in the detail panel.
+- Network and disk rates are deltas between samples: the first sample is zero, then updates once per second.
+- Classification is a cgroup/terminal heuristic, not a security boundary. Use custom rules when you need exact definitions.
+- The UI is Chinese-only for now; documentation is bilingual.
+
+---
+
+Continue with [Internals & Extending TuxLens](internals.md) for the data model, JSON schema, evaluation rules, architecture and how to add new rule kinds.
