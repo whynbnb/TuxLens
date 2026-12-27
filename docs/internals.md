@@ -25,14 +25,15 @@ src/
   process_ctl.rs       libc signals, niceness, CPU affinity, tests
   store.rs             XDG config path, groups/rules load/save, sanitization, starter groups, tests
   settings.rs          Theme/language preferences, settings.json persistence, KDE/GTK/GNOME + locale detection, SettingsController, tests
-  settings_window.rs   Standalone settings dialog (theme cards, language cards, status, error, Done button, version chip opening About)
+  rules.rs             Shared RulesController for custom rules (persistence, reference counts, validation), tests
+  settings_window.rs   Standalone tabbed settings dialog (Appearance / Language / Custom Rules, rule editor + kind picker overlays, status, Done button, version chip opening About)
   about.rs             Standalone About window, version/author/license constants, upstream URL opener, tests
   i18n.rs              Runtime Language (Zh/En), tr(zh, en), tf! format macro and plural helper
   text_input.rs        Single-line text input entity (trimmed from GPUI's input example), theme-aware colors and placeholder updates
   theme.rs             Dark/light palettes, Appearance global, semantic color tokens, previews, fonts
   widgets.rs           Icons, icon tiles, meters, line charts, dual-line chart, core bars
   app.rs               Application state, sampler/poller, header, metrics, list, overview, detail panel, settings window handle, shortcuts
-  app/modals.rs        Group editor (condition tree + static member picker), rule library, rule editor, delete confirm, signal confirm, process options, option picker, live language refresh
+  app/modals.rs        Group editor (condition tree + static member picker), delete confirm, signal confirm, process options, option picker, live language refresh
   app/monitor.rs       Apps view and app detail panel, hardware pages (CPU/memory/GPU/NPU/storage/network/battery), process/app action buttons
 assets/icons/*.svg     Embedded icons, tinted through currentColor
 assets/tuxlens*.svg/png App icon (assets/tuxlens.png is the embedded/packaged icon)
@@ -61,6 +62,7 @@ docs/                  Bilingual manual (this file + features) and screenshots
 - Selecting a process stores its PID in a shared `Arc<Mutex<Option<u32>>>` read by the sampler and sends a wake signal. The next sample also reads `smaps_rollup` and counts `/proc/PID/fd` for that process only, avoiding the cost on every process every second.
 - Clicking refresh sends a wake signal; the sampler drains pending wake-ups and samples immediately.
 - `SettingsController` is a shared GPUI `Entity` created before the main window. It loads `settings.json`, detects the system appearance/locale, applies the `theme` and `i18n` globals, and runs a foreground polling task (every 1.8 s) so `System` preferences follow desktop changes. The main window, the settings dialog and the About dialog observe it. On a language change the main window marks `language_dirty`; its next render updates input placeholders and rebuilds an open picker in place via `modals::refresh_language`, preserving its search text. The About dialog exposes the two-component UI version (`about::VERSION`), opens the upstream URL through `xdg-open` with a `gio open` fallback and copies it via the GPUI clipboard.
+- `RulesController` is a shared GPUI `Entity` created inside `TuxLensApp::new` from the loaded state. It owns the persisted user rules plus a mirror of the main window's groups (kept in sync after group saves, deletes and process additions) so the settings **Custom Rules** tab can compute reference counts and persist `groups.json` independently. Rule changes notify the controller; the main window observes it, replaces `saved_rules`, rebuilds memberships and repaints. The latest process list is mirrored into `Arc<Mutex<Vec<ProcessInfo>>>` on each rebuild so the settings rule editor can show a live snapshot preview without sharing the sampler thread.
 
 ## Linux data sources
 
@@ -328,7 +330,7 @@ No code is required: create a group in the UI, combine conditions, save. For man
 
 ```bash
 cargo run                     # debug build
-cargo test                    # 44 unit tests
+cargo test                    # 45 unit tests
 cargo check                   # warning-free
 cargo build --release         # optimized binary at target/release/tuxlens
 ./packaging/install.sh        # build + install for the current user
@@ -346,7 +348,7 @@ cargo build --release         # optimized binary at target/release/tuxlens
   - The script finishes by writing `dist/SHA256SUMS`. `VERSION` and `PKGREL` environment variables can override the version read from `Cargo.toml` and the packaging release (`1`). When bumping a release, keep the `Cargo.toml` version, `packaging/me.whynbnb.tuxlens.metainfo.xml` `<release>` entry and `packaging/arch/PKGBUILD` default in sync.
 - **CI.** `.github/workflows/release.yml` triggers on `v*` tags. The Ubuntu 24.04 job validates the desktop file and AppStream metadata, then builds the AppImage and `.deb`; the `archlinux:base-devel` container job builds the pacman package as a non-root user; the final job merges both artifact sets, regenerates `SHA256SUMS` and attaches everything to the GitHub Release. Building the `.deb` / AppImage on Ubuntu rather than Arch keeps their glibc requirement at the runner's baseline.
 
-Test suites cover wildcard matching, descendant expansion, hard exclusions, `any`-negation inclusion, group references and cycles, rule-library references and live updates, built-in categories, static groups, process-adding semantics (including duplicate leaves under negated roots), empty/negated groups, dangling references, search syntax and size parsing, JSON round-trips including camelCase node reference fields, persistence sanitization, settings serialization and preference resolution, KDE/GTK theme detection and locale fallback, `/proc` stat parsing (including priority), CPU delta math, disk filtering, classification examples, meminfo parsing and extra memory fields, CPU topology parsing, GPU DPM frequency parsing, network kind classification, `.desktop` parsing, Flatpak / cgroup ID extraction, app grouping and filtering, self CPU-affinity reading, real SIGSTOP / SIGCONT / SIGTERM delivery to a child process, and About version/upstream metadata consistency with `Cargo.toml`.
+Test suites cover wildcard matching, descendant expansion, hard exclusions, `any`-negation inclusion, group references and cycles, rule-library references and live updates, built-in categories, static groups, process-adding semantics (including duplicate leaves under negated roots), empty/negated groups, dangling references, search syntax and size parsing, JSON round-trips including camelCase node reference fields, persistence sanitization, settings serialization and preference resolution, KDE/GTK theme detection and locale fallback, `/proc` stat parsing (including priority), CPU delta math, disk filtering, classification examples, meminfo parsing and extra memory fields, CPU topology parsing, GPU DPM frequency parsing, network kind classification, `.desktop` parsing, Flatpak / cgroup ID extraction, app grouping and filtering, self CPU-affinity reading, real SIGSTOP / SIGCONT / SIGTERM delivery to a child process, About version/upstream metadata consistency with `Cargo.toml`, and rule-value validation.
 
 ### Debug demo hooks
 
@@ -360,9 +362,9 @@ Debug builds (`debug_assertions`) support `TUXLENS_DEMO` to open a specific UI s
 | `new-group` | Open an empty new dynamic group editor |
 | `new-static` | Open the group editor switched to static members |
 | `delete` | Open the delete confirmation for the first group |
-| `rule-library` | Add two in-memory sample rules and open the rule library |
-| `edit-rule` | Add the sample rules and open the editor for “Firefox 家族” |
-| `new-rule` | Add the sample rules and open a blank rule editor |
+| `rule-library` | Add two in-memory sample rules and open Settings on the **Custom Rules** tab |
+| `edit-rule` | Add the sample rules and open the rule editor for “Firefox 家族” inside Settings |
+| `new-rule` | Add the sample rules and open a blank rule editor inside Settings |
 | `settings` | Open the standalone settings dialog |
 | `about` | Open the standalone About dialog |
 | `apps` | Open the Apps view |
@@ -374,7 +376,7 @@ Debug builds (`debug_assertions`) support `TUXLENS_DEMO` to open a specific UI s
 
 `select` pairs with `TUXLENS_SELECT=<substring>` (default `firefox`) to choose the non-kernel process with the largest RSS whose name contains the substring, and with `TUXLENS_DEMO_SCROLL=<pixels>` to scroll the detail panel for screenshots. Combined with `TUXLENS_DEMO=...`, debug builds also accept `TUXLENS_DEMO_SWITCH=en-light|en-dark|zh-light|zh-dark`, which calls the settings controller after 1.5 s while the selected demo state (for example an open picker or the settings dialog) stays on screen, validating live theme/language switching and the picker rebuild. Demo data is never saved automatically; saving from a demo editor would persist it, so use a temporary `XDG_CONFIG_HOME` when experimenting. (`TUXLENS_DEMO_SWITCH` does persist the simulated preferences to `settings.json`.)
 
-The screenshots in `docs/` were produced with these hooks on KDE Wayland. `main.png`, `overview.png`, `editor.png`, `rules.png`, `apps.png`, `cpu.png`, `gpu.png`, `storage.png`, `network.png` and `about.png` show the dark theme in Chinese; `settings.png` and `main-en-light.png` show the English UI with the light theme and were captured as active windows. Both language versions of the manual share the same screenshots.
+The screenshots in `docs/` were produced with these hooks on KDE Wayland. `main.png`, `overview.png`, `editor.png`, `rules.png`, `rule-editor.png`, `apps.png`, `cpu.png`, `gpu.png`, `storage.png`, `network.png` and `about.png` show the dark theme in Chinese; `settings.png` and `main-en-light.png` show the English UI with the light theme and were captured as active windows. Both language versions of the manual share the same screenshots.
 
 ## Design decisions and limitations
 
@@ -388,7 +390,8 @@ The screenshots in `docs/` were produced with these hooks on KDE Wayland. `main.
 - **Why parse `.desktop` files ourselves?** TuxLens avoids a GTK / GIO dependency, so the Apps view uses a small `.desktop` parser and XDG directory scan cached once at startup. Matching combines Flatpak IDs, systemd app scopes, executable names and process names, with a synthetic executable row as fallback so custom launchers never vanish.
 - **Process control without a daemon.** Signals, niceness and affinity go straight through libc (`kill`, `setpriority`, `sched_getaffinity` / `sched_setaffinity`). The UI only calls them after a confirmation dialog, reports permission errors inline / as toasts, and deliberately does not include a polkit or setuid helper. Actions therefore cover the current user's processes; root-owned processes require doing the privileged step outside TuxLens.
 - **Why best-effort hardware pages?** Linux exposes GPUs, NPUs, batteries and sensors through heterogeneous sysfs layouts. Each collector is defensive: missing files become `None`, pages show empty states or `—`, and NPU pages explicitly state when the driver exposes no utilization interface. No external probing commands are executed.
-- **Why a separate window instead of another modal?** The main window already layers modals, pickers and toasts; real GPUI dialog windows (`WindowKind::Dialog`, same `app_id = me.whynbnb.tuxlens` as the main window) keep settings and About independent, let the user see the main window recolor and retranslate live behind them, and are tracked by window handles (`TuxLensApp::settings_window`, `SettingsWindow::about_window`) so buttons refocus an existing dialog instead of opening duplicates.
+- **Why a separate window instead of another modal?** The main window already layers modals, pickers and toasts; real GPUI dialog windows (`WindowKind::Dialog`, same `app_id = me.whynbnb.tuxlens` as the main window) keep settings and About independent, let the user see the main window recolor and retranslate live behind them, and are tracked by window handles (`TuxLensApp::settings_window`, `SettingsWindow::about_window`) so buttons refocus an existing dialog instead of opening duplicates. Settings itself is split into Appearance / Language / Custom Rules tabs; About stays a separate dialog from the footer instead of a tab.
+- **Why a shared RulesController?** Custom rules are edited in the settings window but evaluated in the main window (groups, category membership, rule pickers). A small GPUI entity gives both windows one source of truth and live notifications without coupling the two window structs; the settings window only keeps a process-list snapshot for editor previews.
 - **UI language** — Simplified Chinese and English are first-class UI languages; unsupported system locales fall back to English. Built-in content switches live, while user-entered names stay as typed. Adding a language means extending `i18n::Language` and supplying a branch in `tr`/`tf!`; the current two-language helper keeps call sites compact.
 
 ## License

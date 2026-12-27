@@ -41,7 +41,7 @@
   <releases>
     <release version="0.1" date="2026-12-27">
       <description>
-        <p>Linux resource viewer with composable custom process groups, rule library, apps view, hardware pages, explicit process control, settings and about windows, themes and bilingual UI.</p>
+        <p>Linux resource viewer with composable custom process groups, apps view, hardware pages, explicit process control, tabbed settings (appearance, language and custom rules), about window, themes and bilingual UI.</p>
       </description>
     </release>
   </releases>

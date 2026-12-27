@@ -12,9 +12,9 @@ This is the complete user guide for TuxLens: what every screen does, how to buil
 | --- | --- | --- |
 | ![Settings dialog](settings.png) | ![English light theme](main-en-light.png) | ![Group overview](overview.png) |
 
-| Group editor | Rule library |
-| --- | --- |
-| ![Group editor](editor.png) | ![Rule library](rules.png) |
+| Group editor | Custom rules tab | Rule editor |
+| --- | --- | --- |
+| ![Group editor](editor.png) | ![Custom rules tab](rules.png) | ![Rule editor](rule-editor.png) |
 
 | Apps view | Processor page | GPU page |
 | --- | --- | --- |
@@ -37,10 +37,10 @@ This is the complete user guide for TuxLens: what every screen does, how to buil
 | **Apps view** | Running desktop apps aggregated from `.desktop` entries, Flatpak IDs and systemd app scopes, with per-app CPU, memory, disk I/O, detail panel and app-wide process control |
 | **Hardware pages** | Processor (cores, frequency, temperature, per-core grid), memory (breakdown, swap), GPU (utilization, VRAM, temperature, power, frequency), NPU, storage devices and network interfaces with live graphs, plus battery health when present |
 | **Custom groups** | Nested `AND / OR / NOT` condition tree, 19 Linux-native rule kinds, rule-library references, group references, static members, include-descendants, live preview |
-| **Rule library** | 17 read-only built-in rules plus user-defined named rules; referenced rules update every group at once |
+| **Rule library** | 17 read-only built-in rules plus user-defined named rules, managed in **Settings → Custom Rules**; referenced rules update every group at once |
 | **Built-in categories** | System Core, Desktop Apps, User Services, Other Processes — evaluated by the same group engine |
 | **Group overview** | Per-category and per-group process counts, CPU / memory totals, condition summary, top processes, one-click jump into the filtered list |
-| **Settings** | Standalone dialog for **System / Dark / Light** theme and **System / 简体中文 / English** language; applies live to every open window |
+| **Settings** | Standalone tabbed dialog (**Appearance**, **Language**, **Custom Rules**) for **System / Dark / Light** theme, **System / 简体中文 / English** language and custom rules; applies live to every open window |
 | **About** | Standalone dialog opened from the version chip in the settings footer: app icon, version, feature summary, author, MIT license, tech stack, config directory and upstream repository link with open / copy actions |
 | **Persistence** | Groups and the rule library live in `~/.config/tuxlens/groups.json`; appearance and language live in `~/.config/tuxlens/settings.json` |
 
@@ -148,15 +148,16 @@ Explicit `NOT` nodes at the root, or under an `AND` group, form a **hard exclusi
 
 ### 4.2 Rule library
 
-Open the **规则库 (Rule Library)** card in the sidebar.
+Custom rules now live in **Settings → 自定义规则 (Custom Rules)** (open Settings with `Ctrl+,` or the header sliders button). The tab has two columns:
 
 - **内置规则 (Built-in rules, 17, read-only):** shared with the built-in categories. They can be referenced from any condition tree, but cannot be edited or deleted.
 - **我的规则 (My rules):** named rules you create, edit or delete.
   - **新建规则 (New Rule):** enter a name, choose a condition type, fill in the value (or pick a choice chip), and check the live **当前快照预览 (current snapshot preview)** showing how many processes match right now.
-  - **Edit** updates the rule; every group that references it is recomputed immediately.
+  - **Edit** updates the rule; every group that references it is recomputed immediately (the main window observes the shared rule store and refreshes live).
   - **Delete** is refused while any custom group references the rule.
   - A blank name falls back to a short description of the rule.
   - Values are validated: UID and thread thresholds must be non-negative integers; CPU and memory thresholds must be non-negative numbers; non-value rules need no value.
+  - Rules are saved immediately to `~/.config/tuxlens/groups.json` together with groups; the rule editor closes with **Cancel**, the **×** button or `Esc`.
 
 ### 4.3 Referencing rules and groups
 
@@ -276,7 +277,7 @@ Empty values on value-requiring rules are treated as vacuous and ignored inside 
 | Sidebar built-in categories | Filter to that built-in category |
 | Sidebar custom group row | Select the group and filter the list; hover for edit/delete |
 | Sidebar **＋ 新建分组 (New Group)** | Open the group editor for a new dynamic group |
-| Sidebar **规则库 (Rule Library)** card | Open the rule library |
+| Settings → **自定义规则 (Custom Rules)** tab | View built-in rules and create, edit or delete custom rules |
 | Header search box | Type plain text or query conditions; **×** clears it |
 | Header **列表 / 分组 (List / Groups)** | Switch between the process table and the group overview |
 | Header pause button | Freeze / resume live UI updates |
@@ -287,7 +288,7 @@ Empty values on value-requiring rules are treated as vacuous and ignored inside 
 | Process row | Select and show details |
 | Detail panel **×** / toolbar **详情 (Details)** | Close or reopen the detail panel |
 | Group editor | **取消 / 创建分组 / 保存修改**; click the icon button to pick an icon; top-right type switch toggles dynamic/static |
-| Rule library | **＋ 新建规则**; pencil/trash on user rules |
+| Settings → Custom Rules tab | **＋ 新建规则**; pencil/trash on user rules; the rule editor supports `Enter` to save and `Esc` to cancel |
 | Option picker | Click an option, type in the filter box, or press `Esc` / the **×** button |
 | Keyboard | `Ctrl+F` focus search; `Ctrl+N` new group; `Ctrl+,` open settings; `Esc` close picker / modal, or clear search; `Enter` saves from group name and rule editor inputs; inputs support standard `Ctrl+A/C/V/X`, arrow keys, Home/End and Backspace/Delete |
 
@@ -297,10 +298,13 @@ When an option picker is open, the editor behind it is kept in memory but tempor
 
 Open **Settings** from the sliders button at the right end of the header or with `Ctrl+,`. It is a separate, non-resizable dialog window that remembers its handle: clicking the header button again brings the existing dialog to the front instead of opening a second copy. Close it with **Done**, the top-right **×**, the window close button or `Esc`.
 
-| Section | Choices | Behavior |
+The window is divided into three tabs under the header — **外观 (Appearance)**, **语言 (Language)** and **自定义规则 (Custom Rules)**. **About** is intentionally not a tab: it opens as its own dialog from the version chip in the footer (see [§ 9.2](#92-about-dialog)).
+
+| Tab | Choices | Behavior |
 | --- | --- | --- |
 | **Appearance** | **System**, **Dark**, **Light** | Applies immediately to every open window, including the settings dialog itself and the main window behind it. Each card previews the actual palette. **System** shows the currently detected desktop appearance in its description. |
 | **Language** | **System**, **简体中文**, **English** | Applies immediately to every window, including window titles, built-in rule names and descriptions, built-in categories, condition summaries, validation errors, toasts and placeholders. The System card shows the currently resolved system language. |
+| **Custom Rules** | Built-in rules (read-only) and **My Rules** | Create, edit and delete custom rules in place; the editor is an overlay inside the settings window with rule-name, condition-type picker, value/choice input and current-snapshot preview. The main window updates memberships immediately. |
 
 Details:
 
@@ -308,10 +312,10 @@ Details:
   - KDE/Plasma reads `$XDG_CONFIG_HOME/kdeglobals` (falling back to `~/.config/kdeglobals`), using the luminance of `[Colors:Window] BackgroundNormal` (or the `[General] ColorScheme` name).
   - Other desktops check `GTK_THEME`, GTK 3/4 `settings.ini` (`gtk-application-prefer-dark-theme`, `gtk-theme-name`), GNOME `GSettings` (`color-scheme`, then `gtk-theme`), KDE config as fallback, and `COLORFGBG`. If nothing can be detected, the original dark look is used.
   - The system language comes from `LC_ALL`, `LC_MESSAGES`, `LANG` and the `LANGUAGE` priority list; unsupported locales fall back to English. If no locale variables are present, `plasma-localerc`, `/etc/locale.conf` and `/etc/default/locale` are consulted.
-- **Live language switching.** Static labels, formatted messages, summaries and built-in rules are re-evaluated on the next frame. If an editor, rule editor or option picker is open in the main window, its text and placeholders switch too; an open picker is rebuilt in place and keeps its filter text. Text typed into fields is never translated.
+- **Live language switching.** Static labels, formatted messages, summaries and built-in rules are re-evaluated on the next frame. If an editor, rule editor (in Settings or the main window) or option picker is open, its text and placeholders switch too; an open picker is rebuilt in place and keeps its filter text. Text typed into fields is never translated.
 - **Your data is not translated.** Names of custom groups, user rules and static members stay exactly as entered. Starter groups are created in the UI language active when the groups file is first created.
 - **Version & About.** The bottom-left footer shows the two-component version (`TuxLens 0.1`) and the active interface language. Clicking this chip opens the standalone **About** dialog (or brings its existing window to the front).
-- **Saving.** Every change is written immediately to `$XDG_CONFIG_HOME/tuxlens/settings.json` (atomic temp-file + rename). A failed save is shown inline in the settings dialog while the in-memory change still applies. A corrupt settings file is ignored with a log message and defaults are used. See [Internals § Settings](internals.md#settings-file) for the JSON schema.
+- **Saving.** Appearance and language changes are written immediately to `$XDG_CONFIG_HOME/tuxlens/settings.json` (atomic temp-file + rename). A failed save is shown inline in the settings dialog while the in-memory change still applies. A corrupt settings file is ignored with a log message and defaults are used. Custom rules are saved immediately to `groups.json` alongside groups; save failures keep the rule editor open with an error. See [Internals § Settings](internals.md#settings-file) for the JSON schema.
 
 ### 9.2 About dialog
 

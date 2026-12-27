@@ -14,6 +14,7 @@ mod devices;
 mod i18n;
 mod model;
 mod process_ctl;
+mod rules;
 mod settings;
 mod settings_window;
 mod store;

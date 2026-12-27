@@ -23,6 +23,7 @@ use crate::apps::{self, AppGroup, AppIndex};
 use crate::i18n::{self, Language};
 use crate::model::*;
 use crate::process_ctl::SignalAction;
+use crate::rules::RulesController;
 use crate::settings::SettingsController;
 use crate::settings_window::SettingsWindow;
 use crate::store;
@@ -147,8 +148,6 @@ pub enum InputBinding {
     EditorName,
     EditorCandidateSearch,
     EditorRuleValue(Uuid),
-    RuleEditorName,
-    RuleEditorValue,
     PickerSearch,
 }
 
@@ -156,7 +155,6 @@ pub enum InputBinding {
 pub enum InputSubmit {
     None,
     SaveGroup,
-    SaveRuleEditor,
     Search,
 }
 
@@ -212,11 +210,6 @@ impl GroupEditorState {
     }
 }
 
-pub struct RuleLibraryState {
-    pub builtin_scroll: ScrollHandle,
-    pub user_scroll: ScrollHandle,
-}
-
 pub struct ProcessOptionsState {
     pub pid: u32,
     pub name: String,
@@ -228,23 +221,9 @@ pub struct ProcessOptionsState {
     pub notice: Option<String>,
 }
 
-pub struct RuleEditorState {
-    pub editing_id: Option<Uuid>,
-    pub name: String,
-    pub rule: GroupRule,
-    pub preview_count: usize,
-    pub preview_names: Vec<String>,
-    pub name_input: Entity<TextInput>,
-    pub value_input: Option<Entity<TextInput>>,
-    pub scroll: ScrollHandle,
-    pub notice: Option<String>,
-}
-
 pub enum Modal {
     None,
     GroupEditor(GroupEditorState),
-    RuleLibrary(RuleLibraryState),
-    RuleEditor(RuleEditorState),
     ConfirmDeleteGroup {
         group_id: Uuid,
         name: String,
@@ -266,7 +245,6 @@ pub enum PickerAction {
     NodeGroupRef(Uuid),
     NodeNewGroupRef(Uuid),
     NodeChoice(Uuid),
-    RuleEditorKind,
     GroupIcon,
 }
 
@@ -384,6 +362,8 @@ pub struct TuxLensApp {
     toast: Option<Toast>,
     settings: Entity<SettingsController>,
     settings_window: Option<WindowHandle<SettingsWindow>>,
+    rules: Entity<RulesController>,
+    rule_preview: Arc<Mutex<Vec<ProcessInfo>>>,
     ui_language: Language,
     language_dirty: bool,
     detail_pid: Arc<Mutex<Option<u32>>>,
@@ -405,6 +385,7 @@ pub struct TuxLensApp {
     debug_env_applied: bool,
     _task: Task<()>,
     _settings_sub: Subscription,
+    _rules_sub: Subscription,
 }
 
 impl TuxLensApp {
@@ -445,6 +426,17 @@ impl TuxLensApp {
             cx.notify();
         });
 
+        let rules = cx.new(|_| RulesController::new(groups.clone(), saved_rules.clone()));
+        let rules_sub = cx.observe(&rules, |this, rules, cx| {
+            let latest = rules.read(cx).saved_rules().to_vec();
+            if latest != this.saved_rules {
+                this.saved_rules = latest;
+                this.rebuild_view();
+                cx.notify();
+            }
+        });
+        let rule_preview = Arc::new(Mutex::new(Vec::new()));
+
         let mut app = Self {
             snapshot: SystemSnapshot::empty(),
             pid_index: HashMap::new(),
@@ -474,6 +466,8 @@ impl TuxLensApp {
             toast: None,
             settings,
             settings_window: None,
+            rules,
+            rule_preview,
             ui_language: i18n::language(),
             language_dirty: false,
             detail_pid,
@@ -495,6 +489,7 @@ impl TuxLensApp {
             debug_env_applied: false,
             _task: task,
             _settings_sub: settings_sub,
+            _rules_sub: rules_sub,
         };
         app.rebuild_view();
         app
@@ -514,7 +509,7 @@ impl TuxLensApp {
         // look representative. They are only persisted if the user saves.
         let rule_id = if matches!(
             demo.as_str(),
-            "edit-group" | "rule-library" | "edit-rule" | "picker"
+            "edit-group" | "rule-library" | "edit-rule" | "new-rule" | "picker"
         ) {
             let firefox = SavedRule::user_rule(
                 i18n::tr("Firefox 家族", "Firefox Family"),
@@ -525,8 +520,19 @@ impl TuxLensApp {
                 GroupRule::new(RuleKind::MemAtLeastMb, "500"),
             );
             let id = firefox.id;
+            let heavy_id = heavy.id;
             self.saved_rules.push(firefox);
             self.saved_rules.push(heavy);
+            let demo_rules = self.saved_rules.clone();
+            self.rules.update(cx, |rules, cx| {
+                // Mirror the demo rules without persistence via transient insert.
+                for rule in demo_rules
+                    .into_iter()
+                    .filter(|r| r.id == id || r.id == heavy_id)
+                {
+                    rules.add_transient_rule(rule, cx);
+                }
+            });
             Some(id)
         } else {
             None
@@ -625,13 +631,13 @@ impl TuxLensApp {
                 })
                 .detach();
             }
-            "rule-library" => self.open_rule_library(window, cx),
-            "edit-rule" => {
-                if let Some(id) = rule_id {
-                    self.open_rule_editor(Some(id), window, cx);
-                }
+            "rule-library" => {
+                self.open_settings_window_rules(window, None, cx);
             }
-            "new-rule" => self.open_rule_editor(None, window, cx),
+            "edit-rule" => {
+                self.open_settings_window_rules(window, rule_id.map(Some), cx);
+            }
+            "new-rule" => self.open_settings_window_rules(window, Some(None), cx),
             "select" => {
                 self.demo_select_name =
                     Some(std::env::var("TUXLENS_SELECT").unwrap_or_else(|_| "firefox".into()));
@@ -702,7 +708,14 @@ impl TuxLensApp {
         }
     }
 
+    pub(super) fn sync_rule_groups(&mut self, cx: &mut Context<Self>) {
+        let groups = self.groups.clone();
+        self.rules
+            .update(cx, |rules, cx| rules.set_groups(groups, cx));
+    }
+
     fn rebuild_view(&mut self) {
+        *self.rule_preview.lock().unwrap() = self.snapshot.processes.clone();
         self.memberships =
             compute_group_memberships(&self.groups, &self.snapshot.processes, &self.saved_rules);
         self.category_memberships =
@@ -859,13 +872,6 @@ impl TuxLensApp {
     }
 
     fn refresh_open_editor_after_snapshot(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.modal, Modal::RuleEditor(_)) {
-            if let Modal::RuleEditor(mut editor) = std::mem::replace(&mut self.modal, Modal::None) {
-                self.refresh_rule_preview(&mut editor);
-                self.modal = Modal::RuleEditor(editor);
-            }
-            return;
-        }
         if !matches!(self.modal, Modal::GroupEditor(_)) {
             return;
         }
@@ -942,22 +948,6 @@ impl TuxLensApp {
                     self.modal = Modal::GroupEditor(editor);
                 }
             }
-            InputBinding::RuleEditorName => {
-                if let Modal::RuleEditor(editor) = &mut self.modal {
-                    editor.name = text.to_string();
-                    editor.notice = None;
-                }
-            }
-            InputBinding::RuleEditorValue => {
-                if let Modal::RuleEditor(mut editor) =
-                    std::mem::replace(&mut self.modal, Modal::None)
-                {
-                    editor.rule.value = text.to_string();
-                    editor.notice = None;
-                    self.refresh_rule_preview(&mut editor);
-                    self.modal = Modal::RuleEditor(editor);
-                }
-            }
             InputBinding::PickerSearch => {
                 if let Some(picker) = &mut self.picker {
                     picker.search = text.to_string();
@@ -975,34 +965,11 @@ impl TuxLensApp {
     ) {
         match submit {
             InputSubmit::SaveGroup => self.save_group_editor(window, cx),
-            InputSubmit::SaveRuleEditor => self.save_rule_editor(window, cx),
             InputSubmit::None | InputSubmit::Search => {}
         }
     }
 
     fn ensure_editor_inputs(&mut self, cx: &mut Context<Self>) {
-        // Rule editor: one value input for text / number rule kinds.
-        if let Modal::RuleEditor(editor) = &self.modal {
-            let needs_value_input = matches!(
-                editor.rule.kind.value_mode(),
-                ValueMode::Text | ValueMode::Number
-            );
-            if needs_value_input && editor.value_input.is_none() {
-                let initial = editor.rule.value.clone();
-                let input = build_text_input(
-                    cx,
-                    editor.rule.kind.placeholder(),
-                    initial,
-                    InputBinding::RuleEditorValue,
-                    InputSubmit::SaveRuleEditor,
-                );
-                if let Modal::RuleEditor(editor) = &mut self.modal {
-                    editor.value_input = Some(input);
-                }
-            }
-            return;
-        }
-
         let Modal::GroupEditor(editor) = &self.modal else {
             return;
         };
@@ -1185,6 +1152,36 @@ impl TuxLensApp {
     /// Open the standalone settings dialog, or bring the existing one to the
     /// front if it is still open.
     pub(super) fn open_settings_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_window_at(
+            crate::settings_window::SettingsTab::Appearance,
+            None,
+            window,
+            cx,
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    fn open_settings_window_rules(
+        &mut self,
+        window: &mut Window,
+        editor: Option<Option<Uuid>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings_window_at(
+            crate::settings_window::SettingsTab::Rules,
+            editor,
+            window,
+            cx,
+        );
+    }
+
+    fn open_settings_window_at(
+        &mut self,
+        tab: crate::settings_window::SettingsTab,
+        editor: Option<Option<Uuid>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(handle) = self.settings_window {
             if handle
                 .update(cx, |_, window, _| window.activate_window())
@@ -1196,9 +1193,11 @@ impl TuxLensApp {
         }
 
         let controller = self.settings.clone();
+        let rules = self.rules.clone();
+        let preview = self.rule_preview.clone();
         let parent = window.bounds();
-        let dialog_width = 650.0f32;
-        let dialog_height = 700.0f32;
+        let dialog_width = 860.0f32;
+        let dialog_height = 760.0f32;
         let left =
             parent.origin.x + px(((parent.size.width.as_f32() - dialog_width) / 2.0).max(24.0));
         let top =
@@ -1218,12 +1217,19 @@ impl TuxLensApp {
                 app_id: Some(crate::APP_ID.into()),
                 focus: true,
                 icon: crate::window_icon(),
-                window_min_size: Some(size(px(600.), px(640.))),
+                window_min_size: Some(size(px(820.), px(700.))),
                 ..Default::default()
             },
             move |window, cx| {
                 window.set_window_title(i18n::tr("设置 — TuxLens", "Settings — TuxLens"));
-                let view = cx.new(|cx| SettingsWindow::new(controller.clone(), cx));
+                let view = cx.new(|cx| {
+                    SettingsWindow::new(controller.clone(), rules.clone(), preview.clone(), tab, cx)
+                });
+                if let Some(editor_request) = editor {
+                    view.update(cx, |view, cx| {
+                        view.open_initial_rule_editor(editor_request, cx)
+                    });
+                }
                 window.focus(&view.read(cx).focus_handle(cx), cx);
                 view
             },
@@ -1285,9 +1291,6 @@ impl TuxLensApp {
         }
         if self.picker.is_some() {
             self.close_picker(window, cx);
-            cx.stop_propagation();
-        } else if matches!(self.modal, Modal::RuleEditor(_)) {
-            self.open_rule_library(window, cx);
             cx.stop_propagation();
         } else if !matches!(self.modal, Modal::None) {
             self.modal = Modal::None;
@@ -1779,65 +1782,6 @@ impl TuxLensApp {
                 .child(group_rows)
                 .child(new_group_button),
         );
-
-        // --- Rule library card --------------------------------------------
-        let custom_rule_count = self.saved_rules.len();
-        let rule_card = div()
-            .id("open-rule-library")
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .p(px(12.))
-            .rounded(px(12.))
-            .bg(theme::surface().opacity(0.72))
-            .border_1()
-            .border_color(theme::border_soft())
-            .cursor_pointer()
-            .hover(|style| style.border_color(theme::border_strong()))
-            .on_click(cx.listener(|this, _, window, cx| this.open_rule_library(window, cx)))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(9.))
-                    .child(icon_tile("book", theme::blue(), 28., 15.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::text())
-                                    .child(i18n::tr("规则库", "Rule Library")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(theme::text_muted())
-                                    .child(tf!(
-                                        "{} 条内置 · {} 条自定义",
-                                        "{} built-in · {} custom",
-                                        builtin_rules().len(),
-                                        custom_rule_count
-                                    )),
-                            ),
-                    )
-                    .child(icon("chevron-right", 14., theme::text_muted())),
-            )
-            .child(
-                div()
-                    .text_size(px(10.5))
-                    .line_height(px(16.))
-                    .text_color(theme::text_muted())
-                    .child(i18n::tr(
-                        "保存常用规则，在任意分组中引用；修改一次，所有引用同步生效。",
-                        "Save reusable rules and reference them in any group; edit once and every reference updates.",
-                    )),
-            );
-        body = body.child(rule_card);
 
         // --- Footer --------------------------------------------------------
         let live_color = if self.paused {
