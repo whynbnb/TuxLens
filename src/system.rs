@@ -6,6 +6,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::devices::DeviceSampler;
 use crate::model::{ProcessInfo, ProcessKind, SystemSnapshot};
 
 #[derive(Clone, Debug, Default)]
@@ -44,6 +45,7 @@ pub struct Collector {
     prev_procs: HashMap<u32, ProcPrev>,
     prev_net: Option<(u64, u64)>,
     prev_disk: Option<(u64, u64)>,
+    devices: DeviceSampler,
 }
 
 impl Collector {
@@ -66,6 +68,7 @@ impl Collector {
             prev_procs: HashMap::new(),
             prev_net: None,
             prev_disk: None,
+            devices: DeviceSampler::new(),
         }
     }
 
@@ -158,6 +161,7 @@ impl Collector {
         processes.sort_by_key(|p| p.pid);
         self.prev_procs = next_prev;
         self.prev_time = Some(now);
+        let devices = self.devices.sample(dt);
 
         SystemSnapshot {
             hostname: self.info.hostname.clone(),
@@ -184,6 +188,7 @@ impl Collector {
             net_tx_bps,
             disk_read_bps,
             disk_write_bps,
+            devices,
             processes,
             sampled_at: now,
         }
@@ -295,6 +300,9 @@ impl Collector {
             private_bytes: rss_bytes.saturating_sub(shared_bytes),
             disk_read_bps,
             disk_write_bps,
+            priority: parsed.priority,
+            cpu_user_secs: parsed.utime as f64 / self.info.hz,
+            cpu_system_secs: parsed.stime as f64 / self.info.hz,
             pss_bytes,
             swap_bytes,
             open_fds,
@@ -321,6 +329,7 @@ struct StatFields {
     tty_nr: i64,
     utime: u64,
     stime: u64,
+    priority: i32,
     nice: i32,
     threads: u32,
     starttime: u64,
@@ -348,6 +357,7 @@ fn parse_stat(stat: &str) -> Option<StatFields> {
         tty_nr: field(4)?.parse().ok()?,
         utime: field(11)?.parse().ok()?,
         stime: field(12)?.parse().ok()?,
+        priority: field(15)?.parse().ok()?,
         nice: field(16)?.parse().ok()?,
         threads: field(17)?.parse().ok()?,
         starttime: field(19)?.parse().ok()?,
@@ -839,6 +849,7 @@ mod tests {
         assert_eq!(parsed.ppid, 1);
         assert_eq!(parsed.utime, 10);
         assert_eq!(parsed.stime, 25);
+        assert_eq!(parsed.priority, 20);
         assert_eq!(parsed.nice, 0);
         assert_eq!(parsed.threads, 12);
         assert_eq!(parsed.starttime, 500);

@@ -16,6 +16,14 @@ This is the complete user guide for TuxLens: what every screen does, how to buil
 | --- | --- |
 | ![Group editor](editor.png) | ![Rule library](rules.png) |
 
+| Apps view | Processor page | GPU page |
+| --- | --- | --- |
+| ![Apps view](apps.png) | ![Processor page](cpu.png) | ![GPU page](gpu.png) |
+
+| Storage page | Network page |
+| --- | --- |
+| ![Storage page](storage.png) | ![Network page](network.png) |
+
 > Screenshots are captured from debug builds with demo data (`TUXLENS_DEMO=...`, see [Internals § Development & screenshots](internals.md#development--screenshots)). Release builds do not contain these hooks and never write demo data automatically.
 
 ## At a glance
@@ -24,7 +32,10 @@ This is the complete user guide for TuxLens: what every screen does, how to buil
 | --- | --- |
 | **System strip** | CPU (total, user/system split, per-core activity bars, trend), memory (used / cached / progress + trend-free legend), network throughput (RX/TX trend), load average and disk I/O |
 | **Process list** | Live rows sorted by CPU, memory, name, kind, threads, PID or user; CPU%, RSS, thread count, PID, user and kind badge; filter/search; pause and refresh |
-| **Process details** | Identity, cgroup, command line, executable, parent PID, start time, nice/state, controlling terminal, open FD count, RSS / PSS / private / shared / virtual / swap breakdown, CPU and memory trend |
+| **Process details** | Identity, cgroup, command line, executable, parent PID, start time, priority / nice, accumulated CPU time, controlling terminal, open FD count, RSS / PSS / private / shared / virtual / swap breakdown, CPU and memory trend |
+| **Process control** | End (SIGTERM), halt (SIGSTOP), continue (SIGCONT) and kill (SIGKILL) with confirmation; nice presets and per-CPU affinity editing for the current user's processes |
+| **Apps view** | Running desktop apps aggregated from `.desktop` entries, Flatpak IDs and systemd app scopes, with per-app CPU, memory, disk I/O, detail panel and app-wide process control |
+| **Hardware pages** | Processor (cores, frequency, temperature, per-core grid), memory (breakdown, swap), GPU (utilization, VRAM, temperature, power, frequency), NPU, storage devices and network interfaces with live graphs, plus battery health when present |
 | **Custom groups** | Nested `AND / OR / NOT` condition tree, 19 Linux-native rule kinds, rule-library references, group references, static members, include-descendants, live preview |
 | **Rule library** | 17 read-only built-in rules plus user-defined named rules; referenced rules update every group at once |
 | **Built-in categories** | System Core, Desktop Apps, User Services, Other Processes — evaluated by the same group engine |
@@ -55,7 +66,7 @@ All data is read directly from `/proc` (`/proc/stat`, `/proc/meminfo`, `/proc/lo
   - search syntax errors in red;
   - live refresh state (`实时 · N 秒前更新`, or `已暂停` when paused);
   - a **详情 (Details)** toggle for the right-hand panel.
-- Use the **列表 / 分组 (List / Groups)** switch in the header to move between the process table and the group overview.
+- Use the **列表 / 分组 / 应用 / 系统 (List / Groups / Apps / System)** switch in the header to move between the process table, group overview, apps view and hardware pages.
 - The pause button in the header freezes UI updates without stopping background sampling; the refresh button requests an immediate sample.
 
 ### Search syntax
@@ -84,9 +95,10 @@ The detail panel sits on the right and can be closed with its **×** button or t
 When no process is selected, it shows a short hint and a tip about group references. With a selection it shows:
 
 - **Identity** — tinted icon, name, kind badge, PID, executable path.
+- **Process control** — buttons for End (SIGTERM), Halt (SIGSTOP), Continue (SIGCONT) and Kill (SIGKILL), each opening a confirmation dialog, plus an **Options** button for niceness and CPU affinity (see [§ 12](#12-process-control--options)).
 - **Quick stats** — CPU%, RSS with virtual memory, nice and state, disk read+write rate.
 - **Recent trend** — CPU% and memory (MB) history collected while the process stays selected (up to 40 samples).
-- **Identity & ownership** — parent PID, user and UID, state, start time, controlling terminal, open file descriptor count.
+- **Identity & ownership** — parent PID, user and UID, state, start time, priority / nice, accumulated user / system CPU time, controlling terminal, open file descriptor count.
 - **Memory breakdown** — segmented private/shared bar plus RSS, PSS, private, shared, virtual and swap figures. PSS, swap and FD count are sampled for the selected process via `smaps_rollup` and `/proc/PID/fd`; they may be unavailable for processes owned by other users.
 - **Command line & cgroup** — full command line and cgroup path in monospace blocks.
 - **Add to custom group** — every custom group with one of:
@@ -298,7 +310,44 @@ Details:
 - **Your data is not translated.** Names of custom groups, user rules and static members stay exactly as entered. Starter groups are created in the UI language active when the groups file is first created.
 - **Saving.** Every change is written immediately to `$XDG_CONFIG_HOME/tuxlens/settings.json` (atomic temp-file + rename). A failed save is shown inline in the settings dialog while the in-memory change still applies. A corrupt settings file is ignored with a log message and defaults are used. See [Internals § Settings](internals.md#settings-file) for the JSON schema.
 
-## 10. Persistence
+## 10. Applications view
+
+The **应用 (Apps)** tab in the header (or **应用 / Apps** in the sidebar) aggregates running desktop applications into one row per application:
+
+- Applications are identified from `.desktop` entries under `$XDG_DATA_HOME/applications`, `$XDG_DATA_DIRS/*/applications`, Flatpak export directories and the Snap desktop directory. Executable names, process names and `StartupWMClass` are matched; `NoDisplay=true` / `Hidden=true` entries are skipped.
+- Flatpak application IDs are extracted from systemd cgroups (`app-flatpak-<id>-<pid>.scope`) or `flatpak run <id>` command lines. systemd application scopes (`app-<name>-<pid>.scope`) are also resolved through desktop IDs and executable names.
+- A desktop-kind process without a matching desktop entry still gets a synthetic row based on its executable, so custom launchers and scripts do not disappear.
+- Columns: **应用 (Application)** with identifier, **进程 (Processes)**, **CPU** (sum of member processes, 100% = one core), **内存 (Memory)** (sum of RSS) and **磁盘 I/O** (read / write rates). The search box filters apps by localized name, identifier, executable and member process names.
+- Selecting an app opens the right-hand **应用详情 (App Details)** panel: name, comment, identifier, executable, aggregate CPU / memory / disk tiles, **End / Halt / Continue / Kill** actions that target every process of the app, and the list of member processes. Clicking a process switches to its process detail panel.
+- Apps are sorted by CPU usage, then memory, then name. The sidebar badge shows the number of currently listed apps.
+
+## 11. Hardware pages
+
+The sidebar **硬件 (Hardware)** section and the **系统 (System)** header tab open dedicated pages. The four global metric cards stay visible above every page; page contents scroll independently.
+
+| Page | What it shows |
+| --- | --- |
+| **处理器 (Processor)** | Usage percentage, user / system split and history graph; model, logical / physical cores and sockets, architecture, virtualization (hypervisor flag / `/sys/hypervisor/type`), max and current average frequency, hottest hwmon sensor, uptime and load; a per-core grid with usage bars and current frequency; all hwmon temperature sensors with warning colors |
+| **内存 (Memory)** | Usage percentage, trend, segmented used / cache / free bar, legend; tiles for total, used, available, free, cached, buffers, shared (`Shmem`), kernel slab / reclaimable, swap total / used, anonymous pages and dirty / writeback; swap meter; detailed breakdown rows |
+| **显卡 (GPU)** | One card per DRM card under `/sys/class/drm/cardN`: vendor / PCI IDs, driver, PCI slot; utilization and history graph (first GPU), VRAM used / total and percentage, GTT memory, temperature, power and cap, core and memory frequency, encoder / decoder fields when exposed, per-GPU details |
+| **NPU** | One card per `/sys/class/accel/accelN`: name, driver, PCI slot and device ID, runtime power state and cumulative suspended time. When the driver does not expose utilization / memory / temperature through sysfs, the page says so instead of inventing values |
+| **存储设备 (Storage)** | Aggregate read / write rates with a two-line history graph; one card per block device (`/sys/block`, loop / ram excluded) with model, `/dev` name, capacity, NVMe SSD / SSD / HDD / virtual badge, removable / read-only badges, current read / write rates, cumulative read / written bytes, PCIe link speed when readable and mount points from `/proc/mounts` |
+| **网络 (Network)** | Aggregate receive / transmit rates and history graph; one card per non-loopback interface with kind (Ethernet, Wi-Fi, bridge, VPN, virtual), up / down state, current and total RX / TX, link speed, MTU, MAC address and IPv4 / IPv6 addresses (from `getifaddrs`) |
+| **电池 (Battery)** | Empty state on desktops; on laptops: status (charging / discharging / full / not charging), capacity and meter, power draw, estimated remaining time, health vs design capacity, charge cycles, technology, temperature, energy now / full / design, voltage, current, manufacturer and model |
+
+All hardware pages read plain `/sys` and `/proc` files; no commands such as `nvidia-smi`, `lspci` or `upower` are executed. Values that a driver does not expose are shown as `—` or with an explanatory empty state.
+
+## 12. Process control & options
+
+> Process actions only run after an explicit click and confirmation. Sampling itself stays read-only. TuxLens sends signals directly through libc and does not escalate privileges, so actions work for processes owned by the same user; root-owned processes show a permission-denied toast or inline error.
+
+- **End (SIGTERM)**, **Halt (SIGSTOP)**, **Continue (SIGCONT)** and **Kill (SIGKILL)** are available in the process detail panel and for whole apps in the app detail panel. Each action opens a confirmation dialog describing the effect (for End / Kill: unsaved work might be lost; for Halt: the process stays suspended until Continue). After confirming, the result is reported as a toast: success count, or the first error (permission denied / process already exited).
+- **进程选项 (Process Options)** opens from the process detail panel:
+  - **Niceness**: quick presets Very high (-10), High (-5), Normal (0), Low (5), Very low (10) plus − / + step buttons within `-20..19`; applied with `setpriority(PRIO_PROCESS, ...)`.
+  - **CPU affinity**: one toggle chip per logical CPU plus **全部 (Toggle all)**; the current mask is read with `sched_getaffinity` and applied with `sched_setaffinity`. At least one CPU must remain selected; unreadable affinity shows an explanation instead of toggles.
+  - Applying sends only changed fields. Errors (for example lowering niceness without privileges) stay visible inside the dialog, while successfully applied fields are kept.
+
+## 13. Persistence
 
 - State file: `$XDG_CONFIG_HOME/tuxlens/groups.json`, falling back to `~/.config/tuxlens/groups.json`.
 - Preferences file: `$XDG_CONFIG_HOME/tuxlens/settings.json` (theme and language preferences, separate from user groups/rules). Missing fields default to `system`.
@@ -308,13 +357,15 @@ Details:
 - A corrupt `groups.json` is left untouched and reported in the log; TuxLens starts with empty groups and rules in memory. A corrupt `settings.json` falls back to default preferences (System theme, System language).
 - The JSON schema, evaluation semantics and manual-editing examples are in [Internals](internals.md#data-model--json-schema).
 
-## 11. Known limitations
+## 14. Known limitations
 
-- Read-only viewer: there are no kill / signal / reniced / freeze actions, by design.
+- Process control is explicit and same-user only: ending, killing, halting, continuing, changing niceness or CPU affinity of another user's process fails with a permission message. There is no polkit / root helper; use the privileged steps separate from TuxLens if needed.
 - Processes owned by other users may not expose `exe`, `io`, `smaps_rollup` or `fd`; the UI shows an empty path, “正在采样…” for PSS or “无权限读取” for FDs. CPU and RSS remain available.
 - CPU percentages use one core = 100% (unlike default `top`, which normalizes across all cores); memory uses RSS in the list and adds PSS in the detail panel.
 - Network and disk rates are deltas between samples: the first sample is zero, then updates once per second.
 - Classification is a cgroup/terminal heuristic, not a security boundary. Use custom rules when you need exact definitions.
+- Hardware coverage follows what Linux exposes in `/sys` and `/proc`: GPU / NPU utilization, VRAM and sensors depend on the driver; NVIDIA model names come from `/proc/driver/nvidia/gpus`; NPU pages may show only device and power state; memory hardware details that require root (such as SMBIOS slots) are not read.
+- App detection is heuristic: Flatpak, systemd app scopes and `.desktop` entries cover common desktop applications; unusual launchers may appear as a synthetic executable row or under another app.
 - The UI supports Simplified Chinese and English only; other system locales fall back to English. Built-in content is translated, but user-entered names (groups, rules, members) are shown as typed.
 - Desktop theme/locale detection is heuristic; explicit Dark/Light or 简体中文/English choices always take precedence over System detection.
 

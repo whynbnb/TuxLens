@@ -7,9 +7,12 @@ compile_error!(
 );
 
 mod app;
+mod apps;
 mod assets;
+mod devices;
 mod i18n;
 mod model;
+mod process_ctl;
 mod settings;
 mod settings_window;
 mod store;

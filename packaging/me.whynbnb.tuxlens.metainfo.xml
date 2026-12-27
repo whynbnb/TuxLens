@@ -39,6 +39,11 @@
     <name>0x574859</name>
   </developer>
   <releases>
+    <release version="0.2.0" date="2026-12-27">
+      <description>
+        <p>Adds the Apps view, processor / memory / GPU / NPU / storage / network / battery pages, and explicit process control with signals, niceness and CPU affinity.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-27">
       <description>
         <p>Initial release with custom process groups, rule library, settings window, themes and bilingual UI.</p>

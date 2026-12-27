@@ -702,8 +702,10 @@ impl TuxLensApp {
     pub(super) fn refresh_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ui_language = i18n::language();
         self.toast = None;
-        let search_placeholder =
-            i18n::tr("搜索进程，或 cpu>5 mem>500MB", "Search, or cpu>5 mem>500MB");
+        let search_placeholder = i18n::tr(
+            "搜索进程或应用，或 cpu>5 mem>500MB",
+            "Search processes or apps, or cpu>5 mem>500MB",
+        );
         self.search_input.update(cx, |input, cx| {
             input.set_placeholder(search_placeholder, cx)
         });
@@ -759,7 +761,11 @@ impl TuxLensApp {
                     input.update(cx, |input, cx| input.set_placeholder(placeholder, cx));
                 }
             }
-            Modal::RuleLibrary(_) | Modal::ConfirmDeleteGroup { .. } | Modal::None => {}
+            Modal::RuleLibrary(_)
+            | Modal::ConfirmDeleteGroup { .. }
+            | Modal::ConfirmSignal { .. }
+            | Modal::ProcessOptions(_)
+            | Modal::None => {}
         }
 
         let Some(action) = self.picker.as_ref().map(|picker| picker.action.clone()) else {
@@ -1218,7 +1224,526 @@ impl TuxLensApp {
             Modal::ConfirmDeleteGroup { group_id, name } => {
                 Some(self.render_confirm_delete(*group_id, name, cx))
             }
+            Modal::ConfirmSignal {
+                pids,
+                target,
+                is_app,
+                action,
+            } => Some(self.render_confirm_signal(pids, target, *is_app, *action, vw, cx)),
+            Modal::ProcessOptions(state) => Some(self.render_process_options(state, vw, vh, cx)),
         }
+    }
+
+    fn render_confirm_signal(
+        &self,
+        pids: &[u32],
+        target: &str,
+        is_app: bool,
+        action: SignalAction,
+        vw: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let color = match action {
+            SignalAction::Term => theme::warning(),
+            SignalAction::Kill => theme::danger(),
+            SignalAction::Stop => theme::amber(),
+            SignalAction::Cont => theme::accent(),
+        };
+        let title = action.confirm_title(target, is_app);
+        let detail = if pids.len() > 1 {
+            tf!(
+                "将同时作用于该应用的 {} 个进程",
+                "Applies to all {} processes of this app",
+                pids.len()
+            )
+        } else {
+            format!("PID {}", pids.first().copied().unwrap_or(0))
+        };
+        let warning = match action {
+            SignalAction::Term | SignalAction::Kill => {
+                i18n::tr("未保存的工作可能丢失。", "Unsaved work might be lost.")
+            }
+            SignalAction::Stop => i18n::tr(
+                "进程会暂停运行，直到选择“继续”。",
+                "The process will be suspended until you choose Continue.",
+            ),
+            SignalAction::Cont => i18n::tr("进程将恢复运行。", "The process will resume running."),
+        };
+        let mut pid_preview = String::new();
+        if pids.len() > 1 {
+            let shown: Vec<String> = pids.iter().take(10).map(|pid| pid.to_string()).collect();
+            pid_preview = if pids.len() > 10 {
+                format!("{} …", shown.join(", "))
+            } else {
+                shown.join(", ")
+            };
+        }
+        let card = div()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(11.))
+                    .px(px(22.))
+                    .py(px(16.))
+                    .border_b_1()
+                    .border_color(theme::border_soft())
+                    .child(icon_tile(action.icon(), color, 34., 17.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::text())
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme::text_muted())
+                                    .child(detail),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("close-confirm-signal")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(30.))
+                            .h(px(30.))
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme::surface_hi()))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
+                            )
+                            .child(icon("x", 15., theme::text_muted())),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .px(px(22.))
+                    .py(px(16.))
+                    .child(
+                        div()
+                            .p(px(12.))
+                            .rounded(px(10.))
+                            .bg(color.opacity(0.08))
+                            .border_1()
+                            .border_color(color.opacity(0.22))
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(theme::text_dim())
+                            .child(warning),
+                    )
+                    .when(!pid_preview.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_family(theme::FONT_MONO)
+                                .text_color(theme::text_muted())
+                                .child(format!("PID: {pid_preview}")),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .px(px(22.))
+                    .py(px(14.))
+                    .border_t_1()
+                    .border_color(theme::border_soft())
+                    .child(ghost_small_button(
+                        "cancel-confirm-signal",
+                        "x",
+                        i18n::tr("取消", "Cancel"),
+                        cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
+                    ))
+                    .child(
+                        div()
+                            .id("apply-confirm-signal")
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .h(px(30.))
+                            .px(px(12.))
+                            .rounded(px(8.))
+                            .bg(color)
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::on_accent())
+                            .hover(|style| style.opacity(0.88))
+                            .on_click(cx.listener(|this, _, _, cx| this.execute_signal(cx)))
+                            .child(icon(action.icon(), 12., theme::on_accent()))
+                            .child(action.label()),
+                    ),
+            );
+        Self::overlay_shell("confirm-signal", card, 440., vw)
+    }
+
+    fn render_process_options(
+        &self,
+        state: &ProcessOptionsState,
+        vw: f32,
+        vh: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let _ = vh;
+        let accent = theme::accent();
+        let current_nice = state.nice;
+        let presets = [
+            (-10, i18n::tr("极高", "Very high")),
+            (-5, i18n::tr("高", "High")),
+            (0, i18n::tr("正常", "Normal")),
+            (5, i18n::tr("低", "Low")),
+            (10, i18n::tr("极低", "Very low")),
+        ];
+        let mut nice_row = div().flex().items_center().gap(px(6.)).flex_wrap();
+        nice_row = nice_row.child(
+            div()
+                .id("opt-nice-dec")
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(28.))
+                .h(px(28.))
+                .rounded(px(8.))
+                .bg(theme::surface())
+                .border_1()
+                .border_color(theme::border())
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::surface_hi()))
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.set_options_nice(current_nice - 1, cx)),
+                )
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .text_color(theme::text_dim())
+                        .child("−"),
+                ),
+        );
+        for (value, label) in presets {
+            let active = state.nice == value;
+            nice_row = nice_row.child(
+                div()
+                    .id(("opt-nice-preset", (value + 20) as usize))
+                    .flex()
+                    .items_center()
+                    .h(px(28.))
+                    .px(px(10.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .bg(if active {
+                        accent.opacity(0.16)
+                    } else {
+                        theme::surface()
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        accent.opacity(0.45)
+                    } else {
+                        theme::border()
+                    })
+                    .text_size(px(11.))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active {
+                        theme::accent_hi()
+                    } else {
+                        theme::text_dim()
+                    })
+                    .hover(|style| style.bg(theme::surface_hi()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_options_nice(value, cx)))
+                    .child(label),
+            );
+        }
+        nice_row = nice_row.child(
+            div()
+                .id("opt-nice-inc")
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(28.))
+                .h(px(28.))
+                .rounded(px(8.))
+                .bg(theme::surface())
+                .border_1()
+                .border_color(theme::border())
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::surface_hi()))
+                .on_click(
+                    cx.listener(move |this, _, _, cx| this.set_options_nice(current_nice + 1, cx)),
+                )
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .text_color(theme::text_dim())
+                        .child("+"),
+                ),
+        );
+
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .px(px(22.))
+            .py(px(16.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_muted())
+                                    .child(i18n::tr("Nice 值（优先级）", "Niceness")),
+                            )
+                            .child(
+                                div()
+                                    .font_family(theme::FONT_MONO)
+                                    .text_size(px(12.))
+                                    .text_color(theme::accent_hi())
+                                    .child(format!("nice {}", state.nice)),
+                            ),
+                    )
+                    .child(nice_row)
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .line_height(px(16.))
+                            .text_color(theme::text_muted())
+                            .child(i18n::tr(
+                                "数值越低优先级越高（-20 最高，19 最低）。降低 Nice 值通常需要更高权限。",
+                                "Lower values mean higher priority (-20 highest, 19 lowest). Lowering niceness usually requires elevated privileges.",
+                            )),
+                    ),
+            );
+
+        if state.affinity_supported {
+            let selected_count = state.affinity.iter().filter(|v| **v).count();
+            let mut core_grid = div().flex().flex_wrap().gap(px(6.));
+            for (index, enabled) in state.affinity.iter().enumerate() {
+                let enabled = *enabled;
+                core_grid = core_grid.child(
+                    div()
+                        .id(("opt-core", index))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(34.))
+                        .h(px(28.))
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .bg(if enabled {
+                            accent.opacity(0.16)
+                        } else {
+                            theme::surface()
+                        })
+                        .border_1()
+                        .border_color(if enabled {
+                            accent.opacity(0.42)
+                        } else {
+                            theme::border()
+                        })
+                        .font_family(theme::FONT_MONO)
+                        .text_size(px(11.))
+                        .text_color(if enabled {
+                            theme::accent_hi()
+                        } else {
+                            theme::text_muted()
+                        })
+                        .hover(|style| style.bg(theme::surface_hi()))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.toggle_options_core(index, cx)),
+                        )
+                        .child(index.to_string()),
+                );
+            }
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_muted())
+                                    .child(tf!(
+                                        "CPU 亲和性 · 已选 {} / {}",
+                                        "CPU affinity · {} of {} selected",
+                                        selected_count,
+                                        state.affinity.len()
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("opt-affinity-all")
+                                    .flex()
+                                    .items_center()
+                                    .h(px(25.))
+                                    .px(px(8.))
+                                    .rounded(px(7.))
+                                    .cursor_pointer()
+                                    .text_size(px(10.5))
+                                    .text_color(theme::accent_hi())
+                                    .hover(|style| style.bg(accent.opacity(0.12)))
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.options_affinity_all(cx)),
+                                    )
+                                    .child(i18n::tr("全部", "Toggle all")),
+                            ),
+                    )
+                    .child(core_grid)
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .line_height(px(16.))
+                            .text_color(theme::text_muted())
+                            .child(i18n::tr(
+                                "选择该进程允许运行的逻辑 CPU 核心。",
+                                "Choose which logical CPUs this process is allowed to run on.",
+                            )),
+                    ),
+            );
+        } else {
+            body = body.child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(18.))
+                    .text_color(theme::text_muted())
+                    .child(i18n::tr(
+                        "无法读取该进程的 CPU 亲和性，因此无法修改核心绑定。",
+                        "The CPU affinity of this process could not be read, so core binding cannot be changed.",
+                    )),
+            );
+        }
+
+        if let Some(notice) = &state.notice {
+            body = body.child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(7.))
+                    .p(px(10.))
+                    .rounded(px(9.))
+                    .bg(theme::danger().opacity(0.1))
+                    .border_1()
+                    .border_color(theme::danger().opacity(0.3))
+                    .child(icon("alert", 14., theme::danger()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(11.5))
+                            .line_height(px(17.))
+                            .text_color(theme::danger())
+                            .child(notice.clone()),
+                    ),
+            );
+        }
+
+        let card = div()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(11.))
+                    .px(px(22.))
+                    .py(px(16.))
+                    .border_b_1()
+                    .border_color(theme::border_soft())
+                    .child(icon_tile("sliders", accent, 34., 17.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::text())
+                                    .child(i18n::tr("进程选项", "Process Options")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme::text_muted())
+                                    .child(format!("{} · PID {}", state.name, state.pid)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("close-process-options")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(30.))
+                            .h(px(30.))
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme::surface_hi()))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
+                            )
+                            .child(icon("x", 15., theme::text_muted())),
+                    ),
+            )
+            .child(body)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .px(px(22.))
+                    .py(px(14.))
+                    .border_t_1()
+                    .border_color(theme::border_soft())
+                    .child(ghost_small_button(
+                        "cancel-process-options",
+                        "x",
+                        i18n::tr("取消", "Cancel"),
+                        cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
+                    ))
+                    .child(primary_small_button(
+                        "apply-process-options",
+                        "check",
+                        i18n::tr("应用", "Apply"),
+                        cx.listener(|this, _, _, cx| this.apply_process_options(cx)),
+                    )),
+            );
+        Self::overlay_shell("process-options", card, 620., vw)
     }
 
     fn overlay_shell(id: &'static str, card: gpui::Div, width: f32, vw: f32) -> AnyElement {

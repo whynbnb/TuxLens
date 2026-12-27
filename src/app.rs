@@ -1,6 +1,7 @@
 //! TuxLens main application: state, actions and the primary window views.
 
 mod modals;
+mod monitor;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -18,8 +19,10 @@ use gpui::{
 };
 use uuid::Uuid;
 
+use crate::apps::{self, AppGroup, AppIndex};
 use crate::i18n::{self, Language};
 use crate::model::*;
+use crate::process_ctl::SignalAction;
 use crate::settings::SettingsController;
 use crate::settings_window::SettingsWindow;
 use crate::store;
@@ -54,6 +57,55 @@ const COL_USER: f32 = 82.0;
 pub enum MainView {
     List,
     Overview,
+    Apps,
+    Device(DevicePage),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DevicePage {
+    Cpu,
+    Memory,
+    Gpu,
+    Npu,
+    Storage,
+    Network,
+    Battery,
+}
+
+impl DevicePage {
+    pub const ALL: [DevicePage; 7] = [
+        DevicePage::Cpu,
+        DevicePage::Memory,
+        DevicePage::Gpu,
+        DevicePage::Npu,
+        DevicePage::Storage,
+        DevicePage::Network,
+        DevicePage::Battery,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DevicePage::Cpu => i18n::tr("处理器", "Processor"),
+            DevicePage::Memory => i18n::tr("内存", "Memory"),
+            DevicePage::Gpu => i18n::tr("显卡", "GPU"),
+            DevicePage::Npu => "NPU",
+            DevicePage::Storage => i18n::tr("存储设备", "Storage"),
+            DevicePage::Network => i18n::tr("网络", "Network"),
+            DevicePage::Battery => i18n::tr("电池", "Battery"),
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            DevicePage::Cpu => "cpu",
+            DevicePage::Memory => "memory",
+            DevicePage::Gpu => "monitor",
+            DevicePage::Npu => "sparkles",
+            DevicePage::Storage => "disk",
+            DevicePage::Network => "network",
+            DevicePage::Battery => "bolt",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -165,6 +217,17 @@ pub struct RuleLibraryState {
     pub user_scroll: ScrollHandle,
 }
 
+pub struct ProcessOptionsState {
+    pub pid: u32,
+    pub name: String,
+    pub orig_nice: i32,
+    pub orig_affinity: Vec<bool>,
+    pub nice: i32,
+    pub affinity: Vec<bool>,
+    pub affinity_supported: bool,
+    pub notice: Option<String>,
+}
+
 pub struct RuleEditorState {
     pub editing_id: Option<Uuid>,
     pub name: String,
@@ -182,7 +245,17 @@ pub enum Modal {
     GroupEditor(GroupEditorState),
     RuleLibrary(RuleLibraryState),
     RuleEditor(RuleEditorState),
-    ConfirmDeleteGroup { group_id: Uuid, name: String },
+    ConfirmDeleteGroup {
+        group_id: Uuid,
+        name: String,
+    },
+    ConfirmSignal {
+        pids: Vec<u32>,
+        target: String,
+        is_app: bool,
+        action: SignalAction,
+    },
+    ProcessOptions(ProcessOptionsState),
 }
 
 #[derive(Clone, Debug)]
@@ -229,6 +302,9 @@ pub struct History {
     pub load: VecDeque<f32>,
     pub rx: VecDeque<f32>,
     pub tx: VecDeque<f32>,
+    pub disk_read: VecDeque<f32>,
+    pub disk_write: VecDeque<f32>,
+    pub gpu: VecDeque<f32>,
 }
 
 impl History {
@@ -239,6 +315,9 @@ impl History {
             load: VecDeque::from([0.0]),
             rx: VecDeque::from([0.0]),
             tx: VecDeque::from([0.0]),
+            disk_read: VecDeque::from([0.0]),
+            disk_write: VecDeque::from([0.0]),
+            gpu: VecDeque::from([0.0]),
         }
     }
 
@@ -254,6 +333,9 @@ impl History {
         push_cap(&mut self.load, snapshot.load1);
         push_cap(&mut self.rx, snapshot.net_rx_bps as f32);
         push_cap(&mut self.tx, snapshot.net_tx_bps as f32);
+        push_cap(&mut self.disk_read, snapshot.disk_read_bps as f32);
+        push_cap(&mut self.disk_write, snapshot.disk_write_bps as f32);
+        push_cap(&mut self.gpu, snapshot.devices.primary_gpu_busy());
     }
 }
 
@@ -283,6 +365,10 @@ pub struct TuxLensApp {
     rows: Vec<u32>,
     selection: Selection,
     view: MainView,
+    last_device: DevicePage,
+    app_index: AppIndex,
+    app_rows: Vec<AppGroup>,
+    detail_app: Option<String>,
     search: String,
     search_error: Option<String>,
     sort: SortState,
@@ -306,9 +392,15 @@ pub struct TuxLensApp {
     search_input: Entity<TextInput>,
     list_scroll: UniformListScrollHandle,
     overview_scroll: ScrollHandle,
+    apps_scroll: ScrollHandle,
+    device_scroll: ScrollHandle,
     detail_scroll: ScrollHandle,
     #[cfg(debug_assertions)]
     demo_select_name: Option<String>,
+    #[cfg(debug_assertions)]
+    demo_app_detail: bool,
+    #[cfg(debug_assertions)]
+    demo_process_action: Option<&'static str>,
     #[cfg(debug_assertions)]
     debug_env_applied: bool,
     _task: Task<()>,
@@ -329,7 +421,10 @@ impl TuxLensApp {
 
         let search_input = build_text_input(
             cx,
-            i18n::tr("搜索进程，或 cpu>5 mem>500MB", "Search, or cpu>5 mem>500MB"),
+            i18n::tr(
+                "搜索进程或应用，或 cpu>5 mem>500MB",
+                "Search processes or apps, or cpu>5 mem>500MB",
+            ),
             "",
             InputBinding::Search,
             InputSubmit::Search,
@@ -360,6 +455,10 @@ impl TuxLensApp {
             rows: Vec::new(),
             selection: Selection::All,
             view: MainView::List,
+            last_device: DevicePage::Cpu,
+            app_index: apps::AppIndex::load(),
+            app_rows: Vec::new(),
+            detail_app: None,
             search: String::new(),
             search_error: None,
             sort: SortState::default(),
@@ -383,9 +482,15 @@ impl TuxLensApp {
             search_input,
             list_scroll: UniformListScrollHandle::new(),
             overview_scroll: ScrollHandle::new(),
+            apps_scroll: ScrollHandle::new(),
+            device_scroll: ScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
             #[cfg(debug_assertions)]
             demo_select_name: None,
+            #[cfg(debug_assertions)]
+            demo_app_detail: false,
+            #[cfg(debug_assertions)]
+            demo_process_action: None,
             #[cfg(debug_assertions)]
             debug_env_applied: false,
             _task: task,
@@ -467,6 +572,24 @@ impl TuxLensApp {
                 self.view = MainView::Overview;
                 self.detail_open = false;
             }
+            "apps" => {
+                self.view = MainView::Apps;
+                self.detail_open = false;
+            }
+            "cpu" | "memory" | "gpu" | "npu" | "storage" | "network" | "battery" => {
+                let page = match demo.as_str() {
+                    "cpu" => DevicePage::Cpu,
+                    "memory" => DevicePage::Memory,
+                    "gpu" => DevicePage::Gpu,
+                    "npu" => DevicePage::Npu,
+                    "storage" => DevicePage::Storage,
+                    "network" => DevicePage::Network,
+                    _ => DevicePage::Battery,
+                };
+                self.last_device = page;
+                self.view = MainView::Device(page);
+                self.detail_open = false;
+            }
             "edit-group" => {
                 if let Some(id) = demo_group_id {
                     self.open_group_editor(Some(id), window, cx);
@@ -504,6 +627,20 @@ impl TuxLensApp {
             "select" => {
                 self.demo_select_name =
                     Some(std::env::var("TUXLENS_SELECT").unwrap_or_else(|_| "firefox".into()));
+            }
+            "app-detail" => {
+                self.view = MainView::Apps;
+                self.detail_open = false;
+                self.demo_app_detail = true;
+            }
+            "process-options" | "signal" => {
+                self.demo_select_name =
+                    Some(std::env::var("TUXLENS_SELECT").unwrap_or_else(|_| "firefox".into()));
+                self.demo_process_action = Some(if demo == "process-options" {
+                    "options"
+                } else {
+                    "signal"
+                });
             }
             _ => {}
         }
@@ -621,6 +758,8 @@ impl TuxLensApp {
             ordering.then_with(|| a.pid.cmp(&b.pid))
         });
         self.rows = rows.into_iter().map(|p| p.pid).collect();
+        self.app_rows =
+            apps::build_app_groups(&self.snapshot.processes, &self.app_index, &self.search);
     }
 
     fn on_snapshot(&mut self, snapshot: SystemSnapshot, cx: &mut Context<Self>) {
@@ -675,12 +814,36 @@ impl TuxLensApp {
                 if let Some(pid) = pid {
                     self.demo_select_name = None;
                     self.select_process(pid, cx);
+                    if let Some(action) = self.demo_process_action.take() {
+                        if let Some((name, _)) = self
+                            .find_process(pid)
+                            .map(|process| (process.name.clone(), process.pid))
+                        {
+                            if action == "options" {
+                                self.open_process_options(pid, name, cx);
+                            } else {
+                                self.open_confirm_signal(
+                                    vec![pid],
+                                    name,
+                                    false,
+                                    SignalAction::Term,
+                                    cx,
+                                );
+                            }
+                        }
+                    }
                     if let Ok(offset) = std::env::var("TUXLENS_DEMO_SCROLL") {
                         if let Ok(offset) = offset.parse::<f32>() {
                             self.detail_scroll
                                 .set_offset(gpui::point(px(0.), px(-offset)));
                         }
                     }
+                }
+            }
+            if self.demo_app_detail {
+                if let Some(key) = self.app_rows.first().map(|app| app.key.clone()) {
+                    self.demo_app_detail = false;
+                    self.select_app(key, cx);
                 }
             }
         }
@@ -878,6 +1041,7 @@ impl TuxLensApp {
     // -----------------------------------------------------------------------
 
     fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.leave_app_detail();
         self.selection = Selection::All;
         self.view = MainView::List;
         self.rebuild_view();
@@ -885,6 +1049,7 @@ impl TuxLensApp {
     }
 
     fn select_category(&mut self, category: ProcessCategory, cx: &mut Context<Self>) {
+        self.leave_app_detail();
         self.selection = Selection::Category(category);
         self.view = MainView::List;
         self.rebuild_view();
@@ -892,6 +1057,7 @@ impl TuxLensApp {
     }
 
     fn select_group(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        self.leave_app_detail();
         self.selection = Selection::Group(id);
         self.view = MainView::List;
         self.rebuild_view();
@@ -904,8 +1070,27 @@ impl TuxLensApp {
         cx.notify();
     }
 
+    fn leave_app_detail(&mut self) {
+        if self.detail_app.take().is_some() {
+            self.detail_open = false;
+        }
+    }
+
     fn set_view(&mut self, view: MainView, cx: &mut Context<Self>) {
+        if !matches!(view, MainView::Apps) {
+            self.leave_app_detail();
+        }
+        if let MainView::Device(page) = view {
+            self.last_device = page;
+        }
         self.view = view;
+        cx.notify();
+    }
+
+    fn select_device(&mut self, page: DevicePage, cx: &mut Context<Self>) {
+        self.leave_app_detail();
+        self.last_device = page;
+        self.view = MainView::Device(page);
         cx.notify();
     }
 
@@ -936,6 +1121,7 @@ impl TuxLensApp {
             }
         }
         self.selected_pid = Some(pid);
+        self.detail_app = None;
         self.detail_open = true;
         *self.detail_pid.lock().unwrap() = Some(pid);
         // Nudge the sampler so PSS / FD count for the newly selected process
@@ -946,6 +1132,7 @@ impl TuxLensApp {
 
     fn close_detail(&mut self, cx: &mut Context<Self>) {
         self.detail_open = false;
+        self.detail_app = None;
         cx.notify();
     }
 
@@ -1242,13 +1429,123 @@ impl TuxLensApp {
                     })
                     .child(total.to_string()),
             );
+        let apps_active = self.view == MainView::Apps;
+        let apps_color = theme::blue();
+        let apps_row = div()
+            .id("nav-apps")
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .h(px(36.))
+            .px(px(10.))
+            .rounded(px(9.))
+            .cursor_pointer()
+            .bg(if apps_active {
+                apps_color.opacity(0.13)
+            } else {
+                rgba(0x00000000).into()
+            })
+            .hover(|style| style.bg(theme::surface().opacity(0.8)))
+            .on_click(cx.listener(|this, _, _, cx| this.set_view(MainView::Apps, cx)))
+            .child(icon(
+                "cube",
+                16.,
+                if apps_active {
+                    apps_color
+                } else {
+                    theme::text_dim()
+                },
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if apps_active {
+                        theme::text()
+                    } else {
+                        theme::text_dim()
+                    })
+                    .child(i18n::tr("应用", "Apps")),
+            )
+            .child(
+                div()
+                    .font_family(theme::FONT_MONO)
+                    .text_size(px(11.))
+                    .text_color(if apps_active {
+                        apps_color
+                    } else {
+                        theme::text_muted()
+                    })
+                    .child(self.app_rows.len().to_string()),
+            );
+
         body = body.child(
             div()
                 .flex()
                 .flex_col()
                 .gap(px(4.))
                 .child(section_caption(i18n::tr("总览", "Overview")))
-                .child(all_row),
+                .child(all_row)
+                .child(apps_row),
+        );
+
+        // --- Hardware pages -----------------------------------------------
+        let mut device_rows = div().flex().flex_col().gap(px(3.));
+        for page in DevicePage::ALL {
+            let active = self.view == MainView::Device(page);
+            let color = monitor::device_color(page);
+            let meta = self.device_sidebar_meta(page);
+            let mut row = div()
+                .id(("nav-device", page as usize))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .h(px(34.))
+                .px(px(10.))
+                .rounded(px(9.))
+                .cursor_pointer()
+                .bg(if active {
+                    color.opacity(0.13)
+                } else {
+                    rgba(0x00000000).into()
+                })
+                .hover(|style| style.bg(theme::surface().opacity(0.8)))
+                .on_click(cx.listener(move |this, _, _, cx| this.select_device(page, cx)))
+                .child(icon(
+                    page.icon(),
+                    15.,
+                    if active { color } else { theme::text_dim() },
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(13.))
+                        .text_color(if active {
+                            theme::text()
+                        } else {
+                            theme::text_dim()
+                        })
+                        .child(page.label()),
+                );
+            if let Some(meta) = meta {
+                row = row.child(
+                    div()
+                        .font_family(theme::FONT_MONO)
+                        .text_size(px(10.5))
+                        .text_color(if active { color } else { theme::text_muted() })
+                        .child(meta),
+                );
+            }
+            device_rows = device_rows.child(row);
+        }
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(section_caption(i18n::tr("硬件", "Hardware")))
+                .child(device_rows),
         );
 
         // --- Built-in categories ------------------------------------------
@@ -1637,8 +1934,8 @@ impl TuxLensApp {
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (title, subtitle) = if self.view == MainView::Overview {
-            (
+        let (title, subtitle) = match self.view {
+            MainView::Overview => (
                 i18n::tr("分组总览", "Group Overview").to_string(),
                 tf!(
                     "内置分类与自定义分组的实时汇总 · {} 个内置分类 · {} 个自定义分组 · {} 个进程",
@@ -1647,9 +1944,17 @@ impl TuxLensApp {
                     self.groups.len(),
                     process_count(self.snapshot.processes.len())
                 ),
-            )
-        } else {
-            (self.header_title(), self.header_subtitle())
+            ),
+            MainView::Apps => (
+                i18n::tr("应用", "Apps").to_string(),
+                tf!(
+                    "正在运行的桌面应用 {} 个 · CPU、内存与磁盘 I/O 按应用汇总",
+                    "{} running desktop apps · CPU, memory and disk I/O aggregated per app",
+                    self.app_rows.len()
+                ),
+            ),
+            MainView::Device(page) => (page.label().to_string(), self.device_subtitle(page)),
+            MainView::List => (self.header_title(), self.header_subtitle()),
         };
         let current_group = if self.view == MainView::List {
             self.current_group().cloned()
@@ -1757,15 +2062,14 @@ impl TuxLensApp {
         let view_button =
             |view: MainView, label: &'static str, icon_name: &'static str| -> Stateful<gpui::Div> {
                 let active = self.view == view;
+                let view_id = match view {
+                    MainView::List => 0usize,
+                    MainView::Overview => 1,
+                    MainView::Apps => 2,
+                    MainView::Device(_) => 3,
+                };
                 div()
-                    .id((
-                        "view-tab",
-                        if view == MainView::List {
-                            0usize
-                        } else {
-                            1usize
-                        },
-                    ))
+                    .id(("view-tab", view_id))
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -1820,6 +2124,16 @@ impl TuxLensApp {
                 MainView::Overview,
                 i18n::tr("分组", "Groups"),
                 "layers",
+            ))
+            .child(view_button(
+                MainView::Apps,
+                i18n::tr("应用", "Apps"),
+                "cube",
+            ))
+            .child(view_button(
+                MainView::Device(self.last_device),
+                i18n::tr("系统", "System"),
+                "activity",
             ));
 
         // Action buttons.
@@ -3311,6 +3625,9 @@ impl TuxLensApp {
     // -----------------------------------------------------------------------
 
     fn render_detail(&self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(key) = self.detail_app.clone() {
+            return self.render_app_detail(key, cx);
+        }
         let mut panel = div()
             .id("detail-scroll")
             .flex()
@@ -3515,7 +3832,57 @@ impl TuxLensApp {
                         process.exe.clone()
                     }),
             );
-        panel = panel.child(identity);
+        let pid = process.pid;
+        let target = process.name.clone();
+        let process_actions = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .px(px(16.))
+            .pb(px(4.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(section_caption(i18n::tr("进程控制", "Process Control")))
+                    .child(self.process_options_button(cx, pid, target.clone())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(7.))
+                    .child(self.signal_action_button(
+                        cx,
+                        vec![pid],
+                        target.clone(),
+                        false,
+                        SignalAction::Term,
+                    ))
+                    .child(self.signal_action_button(
+                        cx,
+                        vec![pid],
+                        target.clone(),
+                        false,
+                        SignalAction::Stop,
+                    ))
+                    .child(self.signal_action_button(
+                        cx,
+                        vec![pid],
+                        target.clone(),
+                        false,
+                        SignalAction::Cont,
+                    ))
+                    .child(self.signal_action_button(
+                        cx,
+                        vec![pid],
+                        target,
+                        false,
+                        SignalAction::Kill,
+                    )),
+            );
+        panel = panel.child(identity).child(process_actions);
 
         // Quick stats 2x2.
         let stat = |label: &'static str, value: String, sub: String, tint: Hsla| -> gpui::Div {
@@ -3733,6 +4100,20 @@ impl TuxLensApp {
                 .child(detail_row(
                     i18n::tr("启动时间", "Started"),
                     &format_start_time(process.start_time),
+                    true,
+                ))
+                .child(detail_row(
+                    i18n::tr("优先级 / Nice", "Priority / Nice"),
+                    &format!("{} / {}", process.priority, process.nice),
+                    true,
+                ))
+                .child(detail_row(
+                    i18n::tr("累计 CPU 时间", "CPU time"),
+                    &format!(
+                        "{} / {}",
+                        monitor::format_cpu_time(process.cpu_user_secs),
+                        monitor::format_cpu_time(process.cpu_system_secs)
+                    ),
                     true,
                 ))
                 .child(detail_row(
@@ -4015,6 +4396,12 @@ impl TuxLensApp {
             })
             .when(self.view == MainView::Overview, |el| {
                 el.child(self.render_overview(cx))
+            })
+            .when(self.view == MainView::Apps, |el| {
+                el.child(self.render_apps(cx))
+            })
+            .when(matches!(self.view, MainView::Device(_)), |el| {
+                el.child(self.render_device_view(cx))
             });
 
         let workspace = div()

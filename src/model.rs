@@ -123,6 +123,11 @@ pub struct ProcessInfo {
     pub private_bytes: u64,
     pub disk_read_bps: f64,
     pub disk_write_bps: f64,
+    /// Kernel priority value from `/proc/PID/stat` (field 18).
+    pub priority: i32,
+    /// Accumulated CPU time from `/proc/PID/stat`, in seconds.
+    pub cpu_user_secs: f64,
+    pub cpu_system_secs: f64,
     /// Populated for the selected process only (from `smaps_rollup`).
     pub pss_bytes: Option<u64>,
     pub swap_bytes: Option<u64>,
@@ -187,6 +192,193 @@ pub fn name_key(name: &str) -> String {
     format!("name:{}", name.to_lowercase())
 }
 
+// ---------------------------------------------------------------------------
+// Device / hardware snapshot (CPU, memory, GPU, NPU, disks, network, battery)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SensorReading {
+    /// hwmon chip name, e.g. `k10temp` or `amdgpu`.
+    pub chip: String,
+    /// Optional channel label, e.g. `Tctl`, `edge`.
+    pub label: String,
+    pub celsius: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct CpuDetails {
+    pub physical_cores: usize,
+    pub sockets: usize,
+    pub architecture: String,
+    pub virtualization: Option<String>,
+    pub max_freq_mhz: Option<u64>,
+    /// Current frequency per logical CPU, in MHz. Empty when unavailable.
+    pub core_freqs_mhz: Vec<Option<u64>>,
+    pub temperatures: Vec<SensorReading>,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct MemoryDetails {
+    pub buffers: u64,
+    pub shared: u64,
+    pub slab: u64,
+    pub swap_cached: u64,
+    pub sreclaimable: u64,
+    pub dirty: u64,
+    pub writeback: u64,
+    pub anon_pages: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct GpuInfo {
+    pub card: String,
+    pub name: String,
+    pub vendor: String,
+    pub vendor_id: String,
+    pub device_id: String,
+    pub driver: String,
+    pub pci_slot: String,
+    pub busy_percent: Option<f32>,
+    pub memory_used: Option<u64>,
+    pub memory_total: Option<u64>,
+    pub gtt_used: Option<u64>,
+    pub gtt_total: Option<u64>,
+    pub temperature_c: Option<f32>,
+    pub power_w: Option<f32>,
+    pub max_power_w: Option<f32>,
+    pub freq_mhz: Option<u64>,
+    pub max_freq_mhz: Option<u64>,
+    pub mem_freq_mhz: Option<u64>,
+    pub video_encoder: Option<f32>,
+    pub video_decoder: Option<f32>,
+}
+
+impl GpuInfo {
+    pub fn memory_percent(&self) -> Option<f32> {
+        match (self.memory_used, self.memory_total) {
+            (Some(used), Some(total)) if total > 0 => {
+                Some((used as f32 / total as f32 * 100.0).clamp(0.0, 100.0))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct NpuInfo {
+    pub name: String,
+    pub driver: String,
+    pub pci_slot: String,
+    pub pci_id: String,
+    pub power_status: String,
+    pub runtime_suspended_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct DiskInfo {
+    pub name: String,
+    pub model: String,
+    pub size_bytes: u64,
+    pub removable: bool,
+    pub read_only: bool,
+    pub rotational: Option<bool>,
+    pub read_bps: f64,
+    pub write_bps: f64,
+    pub read_total_bytes: u64,
+    pub write_total_bytes: u64,
+    pub link_speed: Option<String>,
+    pub mount_points: Vec<String>,
+    pub is_virtual: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum NetKind {
+    Ethernet,
+    Wifi,
+    Bridge,
+    Vpn,
+    Virtual,
+    Loopback,
+    #[default]
+    Other,
+}
+
+impl NetKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            NetKind::Ethernet => tr("有线网络", "Ethernet"),
+            NetKind::Wifi => tr("Wi-Fi", "Wi-Fi"),
+            NetKind::Bridge => tr("网络桥接", "Network bridge"),
+            NetKind::Vpn => tr("VPN 隧道", "VPN tunnel"),
+            NetKind::Virtual => tr("虚拟接口", "Virtual interface"),
+            NetKind::Loopback => tr("回环", "Loopback"),
+            NetKind::Other => tr("其他接口", "Other interface"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct NetInterfaceInfo {
+    pub name: String,
+    pub kind: NetKind,
+    pub operstate: String,
+    pub speed_mbps: Option<u64>,
+    pub mac: String,
+    pub mtu: u64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub rx_bps: f64,
+    pub tx_bps: f64,
+    pub addresses: Vec<String>,
+}
+
+impl NetInterfaceInfo {
+    pub fn is_up(&self) -> bool {
+        self.operstate.eq_ignore_ascii_case("up")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct BatteryInfo {
+    pub name: String,
+    pub status: String,
+    pub capacity: Option<f32>,
+    /// Battery-reported state of health in percent (full / design).
+    pub health_percent: Option<f32>,
+    pub power_w: Option<f32>,
+    pub energy_now_wh: Option<f64>,
+    pub energy_full_wh: Option<f64>,
+    pub energy_design_wh: Option<f64>,
+    pub voltage_v: Option<f64>,
+    pub current_a: Option<f64>,
+    pub temperature_c: Option<f32>,
+    pub cycle_count: Option<u32>,
+    pub technology: Option<String>,
+    pub manufacturer: Option<String>,
+    pub model_name: Option<String>,
+    pub time_remaining_secs: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct DeviceSnapshot {
+    pub cpu: CpuDetails,
+    pub memory: MemoryDetails,
+    pub gpus: Vec<GpuInfo>,
+    pub npus: Vec<NpuInfo>,
+    pub disks: Vec<DiskInfo>,
+    pub networks: Vec<NetInterfaceInfo>,
+    pub batteries: Vec<BatteryInfo>,
+}
+
+impl DeviceSnapshot {
+    pub fn primary_gpu_busy(&self) -> f32 {
+        self.gpus
+            .iter()
+            .find_map(|gpu| gpu.busy_percent)
+            .unwrap_or(0.0)
+    }
+}
+
 /// A lightweight, cloneable process snapshot row for the UI.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SystemSnapshot {
@@ -214,6 +406,7 @@ pub struct SystemSnapshot {
     pub net_tx_bps: f64,
     pub disk_read_bps: f64,
     pub disk_write_bps: f64,
+    pub devices: DeviceSnapshot,
     pub processes: Vec<ProcessInfo>,
     pub sampled_at: std::time::Instant,
 }
@@ -245,6 +438,7 @@ impl SystemSnapshot {
             net_tx_bps: 0.0,
             disk_read_bps: 0.0,
             disk_write_bps: 0.0,
+            devices: DeviceSnapshot::default(),
             processes: Vec::new(),
             sampled_at: std::time::Instant::now(),
         }
@@ -2208,6 +2402,9 @@ mod tests {
             private_bytes: 90 * 1024 * 1024,
             disk_read_bps: 0.0,
             disk_write_bps: 0.0,
+            priority: 20,
+            cpu_user_secs: 0.0,
+            cpu_system_secs: 0.0,
             pss_bytes: None,
             swap_bytes: None,
             open_fds: None,
