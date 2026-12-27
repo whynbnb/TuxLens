@@ -14,7 +14,7 @@
 
 ![TuxLens main window](docs/main.png)
 
-> **Settings are built in.** Open the standalone settings dialog from the header (sliders icon) or with `Ctrl+,` to switch the **theme** (System / Dark / Light) and **UI language** (System / 简体中文 / English). Changes apply live to every open window and persist in `~/.config/tuxlens/settings.json`. See [Documentation](#documentation) for the full manual.
+> **Settings are built in.** Open the standalone settings dialog from the header (sliders icon) or with `Ctrl+,` to switch the **theme** (System / Dark / Light) and **UI language** (System / 简体中文 / English). Changes apply live to every open window and persist in `~/.config/tuxlens/settings.json`. The version chip in the settings footer opens the standalone **About** dialog. See [Documentation](#documentation) for the full manual.
 
 ## Highlights
 
@@ -27,6 +27,7 @@
 - **Rule library** — 17 built-in rules and user-defined named rules; edit a rule once and every group that references it updates immediately.
 - **Built-in categories** — System Core, Desktop Apps, User Services, Other Processes, evaluated by the same group engine used for custom groups.
 - **Settings & localization** — a standalone settings dialog with **System / Dark / Light** appearance (including a complete light palette), **System / 简体中文 / English** UI language, live switching across every open window, KDE / GTK / GNOME theme and locale detection, and persisted preferences.
+- **About dialog** — the version chip in the settings footer opens a standalone About window with the app icon, version, feature summary, author, MIT license, tech stack, config directory and the upstream repository link ([github.com/whynbnb/TuxLens](https://github.com/whynbnb/TuxLens)), with open-in-browser and copy-link actions.
 - **Group overview** — counts, CPU / memory totals, condition summaries and top processes for every category and custom group.
 - **Add from details** — add a selected process to an existing group or create a new group prefilled for it.
 - **Persistence** — groups and rules are stored atomically in `~/.config/tuxlens/groups.json`, preferences in `~/.config/tuxlens/settings.json`; four editable starter groups are loaded on first launch in the active UI language.
@@ -77,7 +78,7 @@ The README gives the overview; the complete manual lives in `docs/` in both Engl
 | **Features & Usage** | [docs/features.md](docs/features.md) | [docs/features.zh-CN.md](docs/features.zh-CN.md) | Every screen, building dynamic / static groups, rule library, search syntax, built-in rule & rule-kind reference, shortcuts, persistence, limitations |
 | **Internals & Extending** | [docs/internals.md](docs/internals.md) | [docs/internals.zh-CN.md](docs/internals.zh-CN.md) | Architecture and data flow, `/proc` data sources, JSON schema, evaluation semantics, extending rule kinds and built-in rules, debug screenshot hooks |
 
-More screenshots: [settings dialog](docs/settings.png) · [English light theme](docs/main-en-light.png) · [apps view](docs/apps.png) · [processor](docs/cpu.png) · [GPU](docs/gpu.png) · [network](docs/network.png) · [storage](docs/storage.png) · [group overview](docs/overview.png) · [group editor](docs/editor.png) · [rule library](docs/rules.png). They are captured from debug builds with demo data; see [Internals § Development & screenshots](docs/internals.md#development--screenshots).
+More screenshots: [settings dialog](docs/settings.png) · [about dialog](docs/about.png) · [English light theme](docs/main-en-light.png) · [apps view](docs/apps.png) · [processor](docs/cpu.png) · [GPU](docs/gpu.png) · [network](docs/network.png) · [storage](docs/storage.png) · [group overview](docs/overview.png) · [group editor](docs/editor.png) · [rule library](docs/rules.png). They are captured from debug builds with demo data; see [Internals § Development & screenshots](docs/internals.md#development--screenshots).
 
 ## Notes
 

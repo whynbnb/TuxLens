@@ -501,7 +501,7 @@ impl TuxLensApp {
     }
 
     /// Debug-build-only hooks used to capture documentation screenshots:
-    /// `TUXLENS_DEMO=overview|edit-group|picker|new-group|new-static|delete|rule-library|edit-rule|new-rule|settings|select`.
+    /// `TUXLENS_DEMO=overview|edit-group|picker|new-group|new-static|delete|rule-library|edit-rule|new-rule|settings|about|select`.
     /// `TUXLENS_DEMO_SWITCH=en-light|en-dark|zh-light|zh-dark` simulates a
     /// settings change while a demo state is open. Release builds compile this out.
     #[cfg(debug_assertions)]
@@ -617,6 +617,14 @@ impl TuxLensApp {
                 }
             }
             "settings" => self.open_settings_window(window, cx),
+            "about" => {
+                let controller = self.settings.clone();
+                let opening = crate::about::open_about_window(controller, window.bounds(), cx);
+                cx.spawn(async move |_this, _cx| {
+                    let _ = opening.await;
+                })
+                .detach();
+            }
             "rule-library" => self.open_rule_library(window, cx),
             "edit-rule" => {
                 if let Some(id) = rule_id {

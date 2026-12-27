@@ -14,7 +14,7 @@
 
 ![TuxLens 主界面](docs/main.png)
 
-> **内置独立设置界面**：点击顶栏的滑杆图标或按 `Ctrl+,` 打开设置窗口，可切换**主题**（跟随系统 / 深色 / 浅色）与**界面语言**（跟随系统 / 简体中文 / English）。更改会对所有已打开窗口立即生效，并保存到 `~/.config/tuxlens/settings.json`。完整手册见[文档](#文档)一节。
+> **内置独立设置界面**：点击顶栏的滑杆图标或按 `Ctrl+,` 打开设置窗口，可切换**主题**（跟随系统 / 深色 / 浅色）与**界面语言**（跟随系统 / 简体中文 / English）。更改会对所有已打开窗口立即生效，并保存到 `~/.config/tuxlens/settings.json`。点击设置窗口左下角的版本信息可打开独立的**关于**窗口。完整手册见[文档](#文档)一节。
 
 ## 功能亮点
 
@@ -27,6 +27,7 @@
 - **规则库** — 17 条内置规则与自定义命名规则；修改一次规则，所有引用它的分组立即同步。
 - **内置分类** — 系统核心、桌面应用、用户服务、其他进程，与自定义分组共用同一套求值引擎。
 - **设置与本地化** — 独立设置窗口提供**跟随系统 / 深色 / 浅色**主题（含完整浅色调色板）与**跟随系统 / 简体中文 / English** 界面语言；切换实时生效，支持 KDE / GTK / GNOME 外观与系统区域设置检测，偏好自动持久化。
+- **关于窗口** — 点击设置窗口左下角的版本信息打开独立关于窗口，展示应用图标、版本、功能摘要、作者、MIT 许可、技术栈、配置目录与上游仓库地址（[github.com/whynbnb/TuxLens](https://github.com/whynbnb/TuxLens)），并支持在浏览器中打开或复制链接。
 - **分组总览** — 展示每个分类和自定义分组的进程数、CPU / 内存合计、条件摘要与 Top 进程。
 - **从详情建组** — 把选中进程加入已有分组，或直接新建一个预填规则的分组。
 - **持久化** — 分组与规则库原子写入 `~/.config/tuxlens/groups.json`，外观与语言偏好写入 `~/.config/tuxlens/settings.json`；首次启动按当前界面语言载入四个可编辑的示例分组。
@@ -87,7 +88,7 @@ README 只提供概览；完整手册维护在 `docs/` 中，提供英文与中�
 | **功能与使用** | [docs/features.md](docs/features.md) | [docs/features.zh-CN.md](docs/features.zh-CN.md) | 每个界面的用途、动态 / 静态分组创建、规则库、搜索语法、内置规则与规则类型参考、快捷键、持久化、已知边界 |
 | **内部原理与扩展** | [docs/internals.md](docs/internals.md) | [docs/internals.zh-CN.md](docs/internals.zh-CN.md) | 架构与数据流、`/proc` 数据来源、JSON 结构、求值语义、新增规则类型与内置规则、debug 截图钩子 |
 
-更多截图：[设置界面](docs/settings.png) · [英文浅色主题](docs/main-en-light.png) · [应用页](docs/apps.png) · [处理器页](docs/cpu.png) · [显卡页](docs/gpu.png) · [网络页](docs/network.png) · [存储设备页](docs/storage.png) · [分组总览](docs/overview.png) · [分组编辑器](docs/editor.png) · [规则库](docs/rules.png)。截图由 debug 构建配合演示数据生成，详见 [Internals § 开发与截图](docs/internals.zh-CN.md#开发与截图)。
+更多截图：[设置界面](docs/settings.png) · [关于窗口](docs/about.png) · [英文浅色主题](docs/main-en-light.png) · [应用页](docs/apps.png) · [处理器页](docs/cpu.png) · [显卡页](docs/gpu.png) · [网络页](docs/network.png) · [存储设备页](docs/storage.png) · [分组总览](docs/overview.png) · [分组编辑器](docs/editor.png) · [规则库](docs/rules.png)。截图由 debug 构建配合演示数据生成，详见 [Internals § 开发与截图](docs/internals.zh-CN.md#开发与截图)。
 
 ## 说明
 

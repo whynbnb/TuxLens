@@ -4,11 +4,12 @@
 
 use gpui::{
     AnyElement, Context, Entity, FocusHandle, Focusable, FontWeight, IntoElement, ParentElement,
-    Render, Stateful, Styled, Subscription, Window, div, prelude::*, px,
+    Render, Stateful, Styled, Subscription, Window, WindowHandle, div, prelude::*, px,
 };
 
 use std::path::Path;
 
+use crate::about::{self, AboutWindow, VERSION};
 use crate::i18n::{self, Language};
 use crate::settings::{LanguagePreference, SettingsController, ThemePreference, settings_path};
 use crate::tf;
@@ -18,6 +19,7 @@ use crate::widgets::*;
 pub struct SettingsWindow {
     controller: Entity<SettingsController>,
     focus_handle: FocusHandle,
+    about_window: Option<WindowHandle<AboutWindow>>,
     _subscription: Subscription,
 }
 
@@ -27,12 +29,37 @@ impl SettingsWindow {
         Self {
             controller,
             focus_handle: cx.focus_handle(),
+            about_window: None,
             _subscription: subscription,
         }
     }
 
     fn close(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
         window.remove_window();
+    }
+
+    fn open_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = self.about_window {
+            if handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+            {
+                return;
+            }
+            self.about_window = None;
+        }
+
+        let controller = self.controller.clone();
+        let opening = about::open_about_window(controller, window.bounds(), cx);
+        let this = cx.entity().downgrade();
+        cx.spawn(async move |_this, cx| {
+            if let Ok(handle) = opening.await {
+                let _ = this.update(cx, |this, _| {
+                    this.about_window = Some(handle);
+                });
+            }
+        })
+        .detach();
     }
 
     fn handle_key_down(
@@ -674,20 +701,67 @@ impl SettingsWindow {
             .bg(theme::panel())
             .child(
                 div()
+                    .id("settings-about")
                     .flex()
                     .items_center()
-                    .gap(px(7.))
+                    .gap(px(8.))
+                    .px(px(9.))
+                    .py(px(5.))
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(theme::border_soft())
+                    .bg(theme::surface().opacity(0.55))
+                    .cursor_pointer()
+                    .hover(|style| {
+                        style
+                            .bg(theme::surface_hi())
+                            .border_color(theme::accent().opacity(0.45))
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| this.open_about(window, cx)))
                     .child(dot(theme::accent(), 6.))
                     .child(
                         div()
-                            .text_size(px(10.5))
-                            .text_color(theme::text_muted())
-                            .child(tf!(
-                                "TuxLens 0.1.0 · 当前界面：{}",
-                                "TuxLens 0.1.0 · Interface: {}",
-                                effective_language
-                            )),
-                    ),
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::text_dim())
+                                            .child(tf!("TuxLens {}", "TuxLens {}", VERSION)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .h(px(16.))
+                                            .px(px(5.))
+                                            .rounded(px(4.))
+                                            .bg(theme::accent().opacity(0.12))
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::accent_hi())
+                                            .child(i18n::tr("关于", "About")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(theme::text_muted())
+                                    .child(tf!(
+                                        "当前界面：{}",
+                                        "Interface: {}",
+                                        effective_language
+                                    )),
+                            ),
+                    )
+                    .child(icon("info", 13., theme::text_muted())),
             )
             .child(
                 div()

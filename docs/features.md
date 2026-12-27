@@ -20,9 +20,9 @@ This is the complete user guide for TuxLens: what every screen does, how to buil
 | --- | --- | --- |
 | ![Apps view](apps.png) | ![Processor page](cpu.png) | ![GPU page](gpu.png) |
 
-| Storage page | Network page |
-| --- | --- |
-| ![Storage page](storage.png) | ![Network page](network.png) |
+| Storage page | Network page | About dialog |
+| --- | --- | --- |
+| ![Storage page](storage.png) | ![Network page](network.png) | ![About dialog](about.png) |
 
 > Screenshots are captured from debug builds with demo data (`TUXLENS_DEMO=...`, see [Internals § Development & screenshots](internals.md#development--screenshots)). Release builds do not contain these hooks and never write demo data automatically.
 
@@ -41,6 +41,7 @@ This is the complete user guide for TuxLens: what every screen does, how to buil
 | **Built-in categories** | System Core, Desktop Apps, User Services, Other Processes — evaluated by the same group engine |
 | **Group overview** | Per-category and per-group process counts, CPU / memory totals, condition summary, top processes, one-click jump into the filtered list |
 | **Settings** | Standalone dialog for **System / Dark / Light** theme and **System / 简体中文 / English** language; applies live to every open window |
+| **About** | Standalone dialog opened from the version chip in the settings footer: app icon, version, feature summary, author, MIT license, tech stack, config directory and upstream repository link with open / copy actions |
 | **Persistence** | Groups and the rule library live in `~/.config/tuxlens/groups.json`; appearance and language live in `~/.config/tuxlens/settings.json` |
 
 ## 1. System overview strip
@@ -281,6 +282,7 @@ Empty values on value-requiring rules are treated as vacuous and ignored inside 
 | Header pause button | Freeze / resume live UI updates |
 | Header refresh button | Request an immediate sample |
 | Header settings button (sliders) | Open the standalone settings dialog, or bring it to the front if already open |
+| Settings footer version chip | Open the standalone About dialog, or bring it to the front if already open |
 | Table header | Click to sort, click again to reverse |
 | Process row | Select and show details |
 | Detail panel **×** / toolbar **详情 (Details)** | Close or reopen the detail panel |
@@ -308,7 +310,19 @@ Details:
   - The system language comes from `LC_ALL`, `LC_MESSAGES`, `LANG` and the `LANGUAGE` priority list; unsupported locales fall back to English. If no locale variables are present, `plasma-localerc`, `/etc/locale.conf` and `/etc/default/locale` are consulted.
 - **Live language switching.** Static labels, formatted messages, summaries and built-in rules are re-evaluated on the next frame. If an editor, rule editor or option picker is open in the main window, its text and placeholders switch too; an open picker is rebuilt in place and keeps its filter text. Text typed into fields is never translated.
 - **Your data is not translated.** Names of custom groups, user rules and static members stay exactly as entered. Starter groups are created in the UI language active when the groups file is first created.
+- **Version & About.** The bottom-left footer shows the two-component version (`TuxLens 0.1`) and the active interface language. Clicking this chip opens the standalone **About** dialog (or brings its existing window to the front).
 - **Saving.** Every change is written immediately to `$XDG_CONFIG_HOME/tuxlens/settings.json` (atomic temp-file + rename). A failed save is shown inline in the settings dialog while the in-memory change still applies. A corrupt settings file is ignored with a log message and defaults are used. See [Internals § Settings](internals.md#settings-file) for the JSON schema.
+
+### 9.2 About dialog
+
+The **About** window is a separate, non-resizable dialog opened from the version chip in the footer of the settings window. It follows the active theme and UI language live, and closes with **Close**, the top-right **×**, the window close button or `Esc`.
+
+It shows:
+
+- the TuxLens artwork, name, `Linux 资源洞察 / Linux Resource Insight` tagline, version (`0.1`) and a short description;
+- a four-card feature summary (custom groups & rule library, apps & hardware monitoring, explicit process control, bilingual themes);
+- project facts: version, author (`0x574859`), license (`MIT`), built with `Rust · GPUI`, platform (`Linux only`) and the config directory (`~/.config/tuxlens`);
+- the upstream repository address **https://github.com/whynbnb/TuxLens** with **Open upstream repository** (opens the default browser via `xdg-open`, falling back to `gio open`) and **Copy link** actions; feedback or errors are shown in the footer notice.
 
 ## 10. Applications view
 

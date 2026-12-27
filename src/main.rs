@@ -6,6 +6,7 @@ compile_error!(
     "TuxLens 仅支持 Linux：它直接读取 /proc、cgroup 与 Linux 桌面会话信息，不提供 macOS / Windows 版本。"
 );
 
+mod about;
 mod app;
 mod apps;
 mod assets;

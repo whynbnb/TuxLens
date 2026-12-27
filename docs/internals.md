@@ -25,7 +25,8 @@ src/
   process_ctl.rs       libc signals, niceness, CPU affinity, tests
   store.rs             XDG config path, groups/rules load/save, sanitization, starter groups, tests
   settings.rs          Theme/language preferences, settings.json persistence, KDE/GTK/GNOME + locale detection, SettingsController, tests
-  settings_window.rs   Standalone settings dialog (theme cards, language cards, status, error and Done button)
+  settings_window.rs   Standalone settings dialog (theme cards, language cards, status, error, Done button, version chip opening About)
+  about.rs             Standalone About window, version/author/license constants, upstream URL opener, tests
   i18n.rs              Runtime Language (Zh/En), tr(zh, en), tf! format macro and plural helper
   text_input.rs        Single-line text input entity (trimmed from GPUI's input example), theme-aware colors and placeholder updates
   theme.rs             Dark/light palettes, Appearance global, semantic color tokens, previews, fonts
@@ -59,7 +60,7 @@ docs/                  Bilingual manual (this file + features) and screenshots
 - If the UI is paused, incoming snapshots are discarded. The sampler keeps running so its delta counters stay valid; resuming does not produce a spike.
 - Selecting a process stores its PID in a shared `Arc<Mutex<Option<u32>>>` read by the sampler and sends a wake signal. The next sample also reads `smaps_rollup` and counts `/proc/PID/fd` for that process only, avoiding the cost on every process every second.
 - Clicking refresh sends a wake signal; the sampler drains pending wake-ups and samples immediately.
-- `SettingsController` is a shared GPUI `Entity` created before the main window. It loads `settings.json`, detects the system appearance/locale, applies the `theme` and `i18n` globals, and runs a foreground polling task (every 1.8 s) so `System` preferences follow desktop changes. Both the main window and the settings dialog observe it. On a language change the main window marks `language_dirty`; its next render updates input placeholders and rebuilds an open picker in place via `modals::refresh_language`, preserving its search text.
+- `SettingsController` is a shared GPUI `Entity` created before the main window. It loads `settings.json`, detects the system appearance/locale, applies the `theme` and `i18n` globals, and runs a foreground polling task (every 1.8 s) so `System` preferences follow desktop changes. The main window, the settings dialog and the About dialog observe it. On a language change the main window marks `language_dirty`; its next render updates input placeholders and rebuilds an open picker in place via `modals::refresh_language`, preserving its search text. The About dialog exposes the two-component UI version (`about::VERSION`), opens the upstream URL through `xdg-open` with a `gio open` fallback and copies it via the GPUI clipboard.
 
 ## Linux data sources
 
@@ -327,7 +328,7 @@ No code is required: create a group in the UI, combine conditions, save. For man
 
 ```bash
 cargo run                     # debug build
-cargo test                    # 43 unit tests
+cargo test                    # 44 unit tests
 cargo check                   # warning-free
 cargo build --release         # optimized binary at target/release/tuxlens
 ./packaging/install.sh        # build + install for the current user
@@ -336,7 +337,7 @@ cargo build --release         # optimized binary at target/release/tuxlens
 
 ### Packaging & desktop integration
 
-- **Application ID.** `APP_ID = "me.whynbnb.tuxlens"` (`src/main.rs`) is passed as `app_id` to both GPUI windows. GPUI maps it to the Wayland `xdg_toplevel.set_app_id` and to X11 `WM_CLASS` (instance and class). The same string names the desktop entry (`packaging/me.whynbnb.tuxlens.desktop`), its `StartupWMClass` / `Icon`, the hicolor icon (`me.whynbnb.tuxlens.png`) and the AppStream component (`packaging/me.whynbnb.tuxlens.metainfo.xml`). KDE / GNOME therefore group the main and settings windows and resolve the correct launcher icon. The executable stays `tuxlens` (`Exec=tuxlens`) and config files remain under `~/.config/tuxlens`.
+- **Application ID.** `APP_ID = "me.whynbnb.tuxlens"` (`src/main.rs`) is passed as `app_id` to every GPUI window (main, settings, About). GPUI maps it to the Wayland `xdg_toplevel.set_app_id` and to X11 `WM_CLASS` (instance and class). The same string names the desktop entry (`packaging/me.whynbnb.tuxlens.desktop`), its `StartupWMClass` / `Icon`, the hicolor icon (`me.whynbnb.tuxlens.png`) and the AppStream component (`packaging/me.whynbnb.tuxlens.metainfo.xml`). KDE / GNOME therefore group the main and settings windows and resolve the correct launcher icon. The executable stays `tuxlens` (`Exec=tuxlens`) and config files remain under `~/.config/tuxlens`.
 - **Shared payload.** Every package installs the same tree: `/usr/bin/tuxlens`, `/usr/share/applications/me.whynbnb.tuxlens.desktop`, `/usr/share/icons/hicolor/256x256/apps/me.whynbnb.tuxlens.png`, `/usr/share/metainfo/me.whynbnb.tuxlens.metainfo.xml` and `/usr/share/licenses/me.whynbnb.tuxlens/LICENSE` (`stage_common_tree` in `packaging/common.sh`). The per-user `install.sh` installs the equivalent files under `~/.local` and removes stale `tuxlens.desktop` / `tuxlens.png` files from older installs.
 - **Formats.** `packaging/build-release.sh [--formats appimage,deb,pacman] [--skip-build]` runs `cargo build --release --locked` once, then delegates to:
   - `build-appimage.sh` — creates `TuxLens.AppDir` (root desktop file, icon, `.DirIcon`, `AppRun -> usr/bin/tuxlens`) and runs `appimagetool` (auto-downloaded to `target/tools/` as `appimagetool-<arch>.AppImage` if absent, run with `--appimage-extract-and-run` so FUSE is not required) to produce `dist/me.whynbnb.tuxlens-<version>-<arch>.AppImage`.
@@ -345,7 +346,7 @@ cargo build --release         # optimized binary at target/release/tuxlens
   - The script finishes by writing `dist/SHA256SUMS`. `VERSION` and `PKGREL` environment variables can override the version read from `Cargo.toml` and the packaging release (`1`). When bumping a release, keep the `Cargo.toml` version, `packaging/me.whynbnb.tuxlens.metainfo.xml` `<release>` entry and `packaging/arch/PKGBUILD` default in sync.
 - **CI.** `.github/workflows/release.yml` triggers on `v*` tags. The Ubuntu 24.04 job validates the desktop file and AppStream metadata, then builds the AppImage and `.deb`; the `archlinux:base-devel` container job builds the pacman package as a non-root user; the final job merges both artifact sets, regenerates `SHA256SUMS` and attaches everything to the GitHub Release. Building the `.deb` / AppImage on Ubuntu rather than Arch keeps their glibc requirement at the runner's baseline.
 
-Test suites cover wildcard matching, descendant expansion, hard exclusions, `any`-negation inclusion, group references and cycles, rule-library references and live updates, built-in categories, static groups, process-adding semantics (including duplicate leaves under negated roots), empty/negated groups, dangling references, search syntax and size parsing, JSON round-trips including camelCase node reference fields, persistence sanitization, settings serialization and preference resolution, KDE/GTK theme detection and locale fallback, `/proc` stat parsing (including priority), CPU delta math, disk filtering, classification examples, meminfo parsing and extra memory fields, CPU topology parsing, GPU DPM frequency parsing, network kind classification, `.desktop` parsing, Flatpak / cgroup ID extraction, app grouping and filtering, self CPU-affinity reading and real SIGSTOP / SIGCONT / SIGTERM delivery to a child process.
+Test suites cover wildcard matching, descendant expansion, hard exclusions, `any`-negation inclusion, group references and cycles, rule-library references and live updates, built-in categories, static groups, process-adding semantics (including duplicate leaves under negated roots), empty/negated groups, dangling references, search syntax and size parsing, JSON round-trips including camelCase node reference fields, persistence sanitization, settings serialization and preference resolution, KDE/GTK theme detection and locale fallback, `/proc` stat parsing (including priority), CPU delta math, disk filtering, classification examples, meminfo parsing and extra memory fields, CPU topology parsing, GPU DPM frequency parsing, network kind classification, `.desktop` parsing, Flatpak / cgroup ID extraction, app grouping and filtering, self CPU-affinity reading, real SIGSTOP / SIGCONT / SIGTERM delivery to a child process, and About version/upstream metadata consistency with `Cargo.toml`.
 
 ### Debug demo hooks
 
@@ -363,6 +364,7 @@ Debug builds (`debug_assertions`) support `TUXLENS_DEMO` to open a specific UI s
 | `edit-rule` | Add the sample rules and open the editor for “Firefox 家族” |
 | `new-rule` | Add the sample rules and open a blank rule editor |
 | `settings` | Open the standalone settings dialog |
+| `about` | Open the standalone About dialog |
 | `apps` | Open the Apps view |
 | `app-detail` | Open the Apps view and select the first listed app after the first snapshot |
 | `cpu`, `memory`, `gpu`, `npu`, `storage`, `network`, `battery` | Open the corresponding hardware page |
@@ -372,7 +374,7 @@ Debug builds (`debug_assertions`) support `TUXLENS_DEMO` to open a specific UI s
 
 `select` pairs with `TUXLENS_SELECT=<substring>` (default `firefox`) to choose the non-kernel process with the largest RSS whose name contains the substring, and with `TUXLENS_DEMO_SCROLL=<pixels>` to scroll the detail panel for screenshots. Combined with `TUXLENS_DEMO=...`, debug builds also accept `TUXLENS_DEMO_SWITCH=en-light|en-dark|zh-light|zh-dark`, which calls the settings controller after 1.5 s while the selected demo state (for example an open picker or the settings dialog) stays on screen, validating live theme/language switching and the picker rebuild. Demo data is never saved automatically; saving from a demo editor would persist it, so use a temporary `XDG_CONFIG_HOME` when experimenting. (`TUXLENS_DEMO_SWITCH` does persist the simulated preferences to `settings.json`.)
 
-The screenshots in `docs/` were produced with these hooks on KDE Wayland. `main.png`, `overview.png`, `editor.png`, `rules.png`, `apps.png`, `cpu.png`, `gpu.png`, `storage.png` and `network.png` show the dark theme in Chinese; `settings.png` and `main-en-light.png` show the English UI with the light theme and were captured as active windows. Both language versions of the manual share the same screenshots.
+The screenshots in `docs/` were produced with these hooks on KDE Wayland. `main.png`, `overview.png`, `editor.png`, `rules.png`, `apps.png`, `cpu.png`, `gpu.png`, `storage.png`, `network.png` and `about.png` show the dark theme in Chinese; `settings.png` and `main-en-light.png` show the English UI with the light theme and were captured as active windows. Both language versions of the manual share the same screenshots.
 
 ## Design decisions and limitations
 
@@ -386,7 +388,7 @@ The screenshots in `docs/` were produced with these hooks on KDE Wayland. `main.
 - **Why parse `.desktop` files ourselves?** TuxLens avoids a GTK / GIO dependency, so the Apps view uses a small `.desktop` parser and XDG directory scan cached once at startup. Matching combines Flatpak IDs, systemd app scopes, executable names and process names, with a synthetic executable row as fallback so custom launchers never vanish.
 - **Process control without a daemon.** Signals, niceness and affinity go straight through libc (`kill`, `setpriority`, `sched_getaffinity` / `sched_setaffinity`). The UI only calls them after a confirmation dialog, reports permission errors inline / as toasts, and deliberately does not include a polkit or setuid helper. Actions therefore cover the current user's processes; root-owned processes require doing the privileged step outside TuxLens.
 - **Why best-effort hardware pages?** Linux exposes GPUs, NPUs, batteries and sensors through heterogeneous sysfs layouts. Each collector is defensive: missing files become `None`, pages show empty states or `—`, and NPU pages explicitly state when the driver exposes no utilization interface. No external probing commands are executed.
-- **Why a separate window instead of another modal?** The main window already layers modals, pickers and toasts; a real second GPUI window (`WindowKind::Dialog`, same `app_id = me.whynbnb.tuxlens` as the main window) keeps settings independent, lets the user see the main window recolor and retranslate live behind it, and is tracked by `TuxLensApp::settings_window` so the header button refocuses an existing dialog.
+- **Why a separate window instead of another modal?** The main window already layers modals, pickers and toasts; real GPUI dialog windows (`WindowKind::Dialog`, same `app_id = me.whynbnb.tuxlens` as the main window) keep settings and About independent, let the user see the main window recolor and retranslate live behind them, and are tracked by window handles (`TuxLensApp::settings_window`, `SettingsWindow::about_window`) so buttons refocus an existing dialog instead of opening duplicates.
 - **UI language** — Simplified Chinese and English are first-class UI languages; unsupported system locales fall back to English. Built-in content switches live, while user-entered names stay as typed. Adding a language means extending `i18n::Language` and supplying a branch in `tr`/`tf!`; the current two-language helper keeps call sites compact.
 
 ## License
