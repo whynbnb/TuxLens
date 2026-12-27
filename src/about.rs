@@ -331,8 +331,8 @@ impl AboutWindow {
                             .line_height(px(16.))
                             .text_color(theme::text_muted())
                             .child(i18n::tr(
-                                "Linux 专属的实时资源查看器：可组合的自定义进程分组、规则库、应用页、硬件页面与显式进程控制。",
-                                "A Linux-only live resource viewer with composable custom process groups, a rule library, apps view, hardware pages and explicit process control.",
+                                "Linux 专属的实时资源查看器：可组合的自定义进程分组、规则库、应用页、硬件页面、系统服务与显式进程控制。",
+                                "A Linux-only live resource viewer with composable custom process groups, a rule library, apps view, hardware pages, system services and explicit process control.",
                             )),
                     ),
             );
@@ -359,8 +359,8 @@ impl AboutWindow {
                         theme::accent(),
                         i18n::tr("应用与硬件监控", "Apps & hardware monitoring"),
                         i18n::tr(
-                            "按应用汇总资源；处理器、内存、显卡、NPU、存储、网络与电池",
-                            "Per-app totals plus processor, memory, GPU, NPU, storage, network and battery",
+                            "按应用汇总资源；处理器、内存、显卡、NPU、存储、网络、电池、风扇与系统服务",
+                            "Per-app totals plus processor, memory, GPU, NPU, storage, network, battery, fans and services",
                         ),
                     )),
             )

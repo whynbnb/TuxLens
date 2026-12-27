@@ -20,8 +20,10 @@
 
 - **系统指标条** — CPU（总体、用户/系统、每核活跃条、趋势）、内存（已用 / 缓存）、网络吞吐（接收/发送）、负载均值与磁盘 I/O，全部直接读取 `/proc`。
 - **进程列表** — CPU%、RSS、线程、PID、用户、类型；表头排序；实时搜索与条件查询；暂停与立即刷新。
-- **进程详情** — 命令行、cgroup、启动时间、优先级 / Nice、累计 CPU 时间、控制终端、FD 数量、RSS / PSS / 私有 / 共享 / 虚拟 / Swap 拆分，以及进程 CPU / 内存趋势。
-- **应用与硬件页面** — 根据 `.desktop` 条目、Flatpak ID 与 systemd 应用作用域按应用汇总 CPU、内存与磁盘 I/O，提供应用详情与应用级进程控制；另有处理器、内存、显卡、NPU、存储设备、网络与电池页面，展示实时曲线、温度、频率、功耗、传感器与硬件详情。
+- **进程详情** — 命令行、cgroup、启动时间、优先级 / Nice、累计 CPU 时间、控制终端、FD 数量、RSS / PSS / 私有 / 共享 / 虚拟 / Swap 拆分、每线程 CPU 明细，以及进程 CPU / 内存趋势。
+- **应用与硬件页面** — 根据 `.desktop` 条目、Flatpak ID 与 systemd 应用作用域按应用汇总 CPU、内存与磁盘 I/O，提供应用详情与应用级进程控制；另有处理器（基础 / 最高 / 当前频率、缓存层级、系统进程 / 线程 / 句柄计数）、内存、显卡、NPU、存储设备（含每设备 I/O 利用率）、网络（含 Wi-Fi 信号）与电池页面，展示实时曲线、温度、频率、功耗与硬件详情，并提供独立的**散热与风扇**页面（hwmon 风扇转速与温度）。
+- **系统服务** — 列出 systemd 系统 / 用户服务或 OpenRC 服务，显示状态、启用状态与作用域并支持文本筛选；启动、停止、重启、启用、禁用都会先要求显式确认，异步执行后刷新列表。
+- **精简视图** — 点击顶栏方框按钮（或按 `Esc`）可把整个工作区替换为最小顶栏和 2×2 网格的四张实时指标卡，方便快速查看。
 - **进程控制** — 需显式确认：结束、暂停、继续或强制终止单个进程或应用的全部进程，并可为当前用户的进程调整 Nice 预设与每核心 CPU 亲和性。
 - **自定义分组** — 动态 `AND / OR / NOT` 条件树（编辑器支持最多 4 层嵌套）、19 种 Linux 原生规则、只读内置规则 + 可复用自定义规则、带循环保护的分组引用、按可执行文件标识的静态成员、包含子进程与硬排除、实时预览。
 - **规则库** — 17 条内置规则与自定义命名规则，统一在 **设置 → 自定义规则** 标签页中管理；修改一次规则，所有引用它的分组立即同步。
@@ -85,17 +87,17 @@ README 只提供概览；完整手册维护在 `docs/` 中，提供英文与中�
 
 | 文档 | English | 简体中文 | 内容 |
 | --- | --- | --- | --- |
-| **功能与使用** | [docs/features.md](docs/features.md) | [docs/features.zh-CN.md](docs/features.zh-CN.md) | 每个界面的用途、动态 / 静态分组创建、规则库、搜索语法、内置规则与规则类型参考、快捷键、持久化、已知边界 |
+| **功能与使用** | [docs/features.md](docs/features.md) | [docs/features.zh-CN.md](docs/features.zh-CN.md) | 每个界面的用途、动态 / 静态分组创建、规则库、系统服务、精简视图、搜索语法、内置规则与规则类型参考、快捷键、持久化、已知边界 |
 | **内部原理与扩展** | [docs/internals.md](docs/internals.md) | [docs/internals.zh-CN.md](docs/internals.zh-CN.md) | 架构与数据流、`/proc` 数据来源、JSON 结构、求值语义、新增规则类型与内置规则、debug 截图钩子 |
 
-更多截图：[设置界面](docs/settings.png) · [自定义规则标签页](docs/rules.png) · [规则编辑器](docs/rule-editor.png) · [关于窗口](docs/about.png) · [英文浅色主题](docs/main-en-light.png) · [应用页](docs/apps.png) · [处理器页](docs/cpu.png) · [显卡页](docs/gpu.png) · [网络页](docs/network.png) · [存储设备页](docs/storage.png) · [分组总览](docs/overview.png) · [分组编辑器](docs/editor.png) · [规则库](docs/rules.png)。截图由 debug 构建配合演示数据生成，详见 [Internals § 开发与截图](docs/internals.zh-CN.md#开发与截图)。
+更多截图：[设置界面](docs/settings.png) · [自定义规则标签页](docs/rules.png) · [规则编辑器](docs/rule-editor.png) · [关于窗口](docs/about.png) · [系统服务](docs/services.png) · [散热与风扇](docs/cooling.png) · [精简视图](docs/compact.png) · [英文浅色主题](docs/main-en-light.png) · [应用页](docs/apps.png) · [处理器页](docs/cpu.png) · [显卡页](docs/gpu.png) · [网络页](docs/network.png) · [存储设备页](docs/storage.png) · [分组总览](docs/overview.png) · [分组编辑器](docs/editor.png)。截图由 debug 构建配合演示数据生成，详见 [Internals § 开发与截图](docs/internals.zh-CN.md#开发与截图)。
 
 ## 说明
 
 - 软件界面支持**简体中文与英文**，可在设置中选择跟随系统区域设置。自定义分组、规则与静态成员的名称属于用户数据，不会随界面语言切换而改写。文档同时维护英中两个版本。
-- 采样过程只读；进程信号、Nice 值与 CPU 亲和性只会在你显式确认后修改，并且仅限同一用户的进程（没有 root 助手或提权逻辑）。
+- 采样过程只读；进程信号、Nice 值与 CPU 亲和性只会在你显式确认后修改，并且仅限同一用户的进程（没有 root 助手或提权逻辑）。系统服务同样只在显式确认后通过发行版自带的 `systemctl` / OpenRC 命令控制；系统作用域操作可能触发 polkit 授权，TuxLens 不自带特权助手。
 - 进程分类是 cgroup / 终端启发式，不是安全边界；需要精确定义时请用自定义规则覆盖。
-- 权限与统计口径说明见 [功能文档 § 已知边界](docs/features.zh-CN.md#14-已知边界)。
+- 权限与统计口径说明见 [功能文档 § 已知边界](docs/features.zh-CN.md#16-已知边界)。
 
 ## 许可
 

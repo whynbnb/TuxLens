@@ -7,7 +7,7 @@ use std::os::unix::fs::MetadataExt;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::devices::DeviceSampler;
-use crate::model::{ProcessInfo, ProcessKind, SystemSnapshot};
+use crate::model::{ProcessInfo, ProcessKind, SystemSnapshot, ThreadInfo};
 
 #[derive(Clone, Debug, Default)]
 struct CpuTimes {
@@ -43,6 +43,8 @@ pub struct Collector {
     prev_cpu: Option<CpuTimes>,
     prev_cores: Vec<CpuTimes>,
     prev_procs: HashMap<u32, ProcPrev>,
+    prev_threads: HashMap<u32, (u64, u64)>,
+    prev_detail_pid: Option<u32>,
     prev_net: Option<(u64, u64)>,
     prev_disk: Option<(u64, u64)>,
     devices: DeviceSampler,
@@ -66,6 +68,8 @@ impl Collector {
             prev_cpu: None,
             prev_cores: Vec::new(),
             prev_procs: HashMap::new(),
+            prev_threads: HashMap::new(),
+            prev_detail_pid: None,
             prev_net: None,
             prev_disk: None,
             devices: DeviceSampler::new(),
@@ -160,6 +164,26 @@ impl Collector {
         }
         processes.sort_by_key(|p| p.pid);
         self.prev_procs = next_prev;
+
+        // Per-thread breakdown for the selected process only.  Switching the
+        // selection clears the cached thread ticks so a recycled TID never
+        // inherits an unrelated CPU delta.
+        if self.prev_detail_pid != detail_pid {
+            self.prev_threads.clear();
+            self.prev_detail_pid = detail_pid;
+        }
+        if let Some(detail_pid) = detail_pid {
+            if let Some(pos) = processes.iter().position(|p| p.pid == detail_pid) {
+                let (threads, next_threads) =
+                    collect_threads(detail_pid, cpu_total_delta, ncpu, &self.prev_threads);
+                processes[pos].thread_list = threads;
+                self.prev_threads = next_threads;
+            } else {
+                self.prev_threads.clear();
+            }
+        } else {
+            self.prev_threads.clear();
+        }
         self.prev_time = Some(now);
         let devices = self.devices.sample(dt);
 
@@ -306,6 +330,7 @@ impl Collector {
             pss_bytes,
             swap_bytes,
             open_fds,
+            thread_list: Vec::new(),
         };
         let prev = ProcPrev {
             ticks,
@@ -315,6 +340,62 @@ impl Collector {
         };
         Some((process, prev))
     }
+}
+
+/// Reads `/proc/PID/task/*/stat` for the selected process and computes each
+/// thread's CPU share.  Returns the sorted thread list and the tick snapshot
+/// to compare against on the next sample.
+fn collect_threads(
+    pid: u32,
+    cpu_total_delta: u64,
+    ncpu: usize,
+    prev: &HashMap<u32, (u64, u64)>,
+) -> (Vec<ThreadInfo>, HashMap<u32, (u64, u64)>) {
+    let mut threads = Vec::new();
+    let mut next = HashMap::new();
+    if let Ok(entries) = fs::read_dir(format!("/proc/{pid}/task")) {
+        for entry in entries.flatten() {
+            let Some(tid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/task/{tid}/stat")) else {
+                continue;
+            };
+            let Some(parsed) = parse_stat(&stat) else {
+                continue;
+            };
+            let ticks = parsed.utime.saturating_add(parsed.stime);
+            let cpu_percent = match prev.get(&tid) {
+                Some(&(prev_ticks, prev_start))
+                    if prev_start == parsed.starttime && cpu_total_delta > 0 =>
+                {
+                    (ticks.saturating_sub(prev_ticks) as f64 / cpu_total_delta as f64
+                        * ncpu as f64
+                        * 100.0) as f32
+                }
+                _ => 0.0,
+            };
+            next.insert(tid, (ticks, parsed.starttime));
+            threads.push(ThreadInfo {
+                tid,
+                name: parsed.comm,
+                state: parsed.state,
+                cpu_percent,
+                nice: parsed.nice,
+                priority: parsed.priority,
+            });
+        }
+    }
+    threads.sort_by(|a, b| {
+        b.cpu_percent
+            .total_cmp(&a.cpu_percent)
+            .then_with(|| a.tid.cmp(&b.tid))
+    });
+    (threads, next)
 }
 
 // ---------------------------------------------------------------------------

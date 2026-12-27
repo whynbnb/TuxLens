@@ -24,6 +24,7 @@ use crate::i18n::{self, Language};
 use crate::model::*;
 use crate::process_ctl::SignalAction;
 use crate::rules::RulesController;
+use crate::services::{ServiceAction, ServiceInfo, ServiceManager, ServiceMessage, ServiceScope};
 use crate::settings::SettingsController;
 use crate::settings_window::SettingsWindow;
 use crate::store;
@@ -60,6 +61,7 @@ pub enum MainView {
     Overview,
     Apps,
     Device(DevicePage),
+    Services,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,10 +73,11 @@ pub enum DevicePage {
     Storage,
     Network,
     Battery,
+    Cooling,
 }
 
 impl DevicePage {
-    pub const ALL: [DevicePage; 7] = [
+    pub const ALL: [DevicePage; 8] = [
         DevicePage::Cpu,
         DevicePage::Memory,
         DevicePage::Gpu,
@@ -82,6 +85,7 @@ impl DevicePage {
         DevicePage::Storage,
         DevicePage::Network,
         DevicePage::Battery,
+        DevicePage::Cooling,
     ];
 
     pub fn label(self) -> &'static str {
@@ -93,6 +97,7 @@ impl DevicePage {
             DevicePage::Storage => i18n::tr("存储设备", "Storage"),
             DevicePage::Network => i18n::tr("网络", "Network"),
             DevicePage::Battery => i18n::tr("电池", "Battery"),
+            DevicePage::Cooling => i18n::tr("散热与风扇", "Cooling & Fans"),
         }
     }
 
@@ -105,6 +110,7 @@ impl DevicePage {
             DevicePage::Storage => "disk",
             DevicePage::Network => "network",
             DevicePage::Battery => "bolt",
+            DevicePage::Cooling => "fan",
         }
     }
 }
@@ -235,6 +241,10 @@ pub enum Modal {
         action: SignalAction,
     },
     ProcessOptions(ProcessOptionsState),
+    ConfirmService {
+        service: ServiceInfo,
+        action: ServiceAction,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -364,6 +374,15 @@ pub struct TuxLensApp {
     settings_window: Option<WindowHandle<SettingsWindow>>,
     rules: Entity<RulesController>,
     rule_preview: Arc<Mutex<Vec<ProcessInfo>>>,
+    services: Vec<ServiceInfo>,
+    services_loading: bool,
+    services_loaded: bool,
+    services_error: Option<String>,
+    services_scope_filter: u8,
+    services_tx: Sender<ServiceMessage>,
+    services_scroll: ScrollHandle,
+    compact: bool,
+    normal_window_size: Option<gpui::Size<gpui::Pixels>>,
     ui_language: Language,
     language_dirty: bool,
     detail_pid: Arc<Mutex<Option<u32>>>,
@@ -384,6 +403,7 @@ pub struct TuxLensApp {
     #[cfg(debug_assertions)]
     debug_env_applied: bool,
     _task: Task<()>,
+    _services_task: Task<()>,
     _settings_sub: Subscription,
     _rules_sub: Subscription,
 }
@@ -412,6 +432,8 @@ impl TuxLensApp {
         );
 
         let task = spawn_snapshot_poller(cx, snap_rx);
+        let (services_tx, services_rx) = mpsc::channel::<ServiceMessage>();
+        let services_task = spawn_services_poller(cx, services_rx);
         let root_focus = cx.focus_handle();
         let settings_sub = cx.observe(&settings, |this, _, cx| {
             // The controller has already updated the runtime language/theme
@@ -468,6 +490,15 @@ impl TuxLensApp {
             settings_window: None,
             rules,
             rule_preview,
+            services: Vec::new(),
+            services_loading: false,
+            services_loaded: false,
+            services_error: None,
+            services_scope_filter: 0,
+            services_tx,
+            services_scroll: ScrollHandle::new(),
+            compact: false,
+            normal_window_size: None,
             ui_language: i18n::language(),
             language_dirty: false,
             detail_pid,
@@ -488,6 +519,7 @@ impl TuxLensApp {
             #[cfg(debug_assertions)]
             debug_env_applied: false,
             _task: task,
+            _services_task: services_task,
             _settings_sub: settings_sub,
             _rules_sub: rules_sub,
         };
@@ -582,7 +614,8 @@ impl TuxLensApp {
                 self.view = MainView::Apps;
                 self.detail_open = false;
             }
-            "cpu" | "memory" | "gpu" | "npu" | "storage" | "network" | "battery" => {
+            "cpu" | "memory" | "gpu" | "npu" | "storage" | "network" | "battery" | "cooling"
+            | "fans" => {
                 let page = match demo.as_str() {
                     "cpu" => DevicePage::Cpu,
                     "memory" => DevicePage::Memory,
@@ -590,11 +623,23 @@ impl TuxLensApp {
                     "npu" => DevicePage::Npu,
                     "storage" => DevicePage::Storage,
                     "network" => DevicePage::Network,
-                    _ => DevicePage::Battery,
+                    "battery" => DevicePage::Battery,
+                    _ => DevicePage::Cooling,
                 };
                 self.last_device = page;
                 self.view = MainView::Device(page);
                 self.detail_open = false;
+            }
+            "services" => {
+                self.view = MainView::Services;
+                self.detail_open = false;
+                self.refresh_services(cx);
+            }
+            "compact" => {
+                self.compact = true;
+                self.normal_window_size = Some(window.bounds().size);
+                let compact_size = size(px(780.), px(450.));
+                window.defer(cx, move |window, _cx| window.resize(compact_size));
             }
             "edit-group" => {
                 if let Some(id) = demo_group_id {
@@ -1058,7 +1103,11 @@ impl TuxLensApp {
         if let MainView::Device(page) = view {
             self.last_device = page;
         }
+        let entering_services = view == MainView::Services && self.view != MainView::Services;
         self.view = view;
+        if entering_services && !self.services_loading {
+            self.refresh_services(cx);
+        }
         cx.notify();
     }
 
@@ -1142,6 +1191,99 @@ impl TuxLensApp {
                 theme::warning(),
             );
         }
+        cx.notify();
+    }
+
+    pub(super) fn refresh_services(&mut self, cx: &mut Context<Self>) {
+        if self.services_loading {
+            return;
+        }
+        self.services_loading = true;
+        self.services_error = None;
+        let tx = self.services_tx.clone();
+        let _ = thread::Builder::new()
+            .name("tuxlens-services".into())
+            .spawn(move || {
+                let result = crate::services::load_services();
+                let _ = tx.send(ServiceMessage::List(result));
+            });
+        cx.notify();
+    }
+
+    pub(super) fn on_service_message(&mut self, message: ServiceMessage, cx: &mut Context<Self>) {
+        match message {
+            ServiceMessage::List(result) => {
+                self.services_loading = false;
+                self.services_loaded = true;
+                match result {
+                    Ok(list) => {
+                        self.services = list;
+                        self.services_error = None;
+                    }
+                    Err(err) => {
+                        self.services_error = Some(err);
+                    }
+                }
+            }
+            ServiceMessage::Action {
+                name,
+                action,
+                result,
+            } => {
+                match result {
+                    Ok(_) => {
+                        let message = if i18n::is_zh() {
+                            format!("服务“{name}”{}", action.past_verb())
+                        } else {
+                            format!("{} service “{name}”", action.past_verb())
+                        };
+                        self.show_toast(message, theme::accent());
+                    }
+                    Err(err) => {
+                        self.show_toast(
+                            tf!(
+                                "服务“{name}”操作失败：{err}",
+                                "Action failed for service “{name}”: {err}"
+                            ),
+                            theme::danger(),
+                        );
+                    }
+                }
+                self.services_loading = false;
+                self.refresh_services(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_confirm_service(
+        &mut self,
+        service: ServiceInfo,
+        action: ServiceAction,
+        cx: &mut Context<Self>,
+    ) {
+        self.modal = Modal::ConfirmService { service, action };
+        self.picker = None;
+        cx.notify();
+    }
+
+    pub(super) fn execute_service_action(&mut self, cx: &mut Context<Self>) {
+        let Modal::ConfirmService { service, action } =
+            std::mem::replace(&mut self.modal, Modal::None)
+        else {
+            return;
+        };
+        let tx = self.services_tx.clone();
+        let _ = thread::Builder::new()
+            .name("tuxlens-service-action".into())
+            .spawn(move || {
+                let result = crate::services::perform_action(&service, action);
+                let _ = tx.send(ServiceMessage::Action {
+                    name: service.name.clone(),
+                    action,
+                    result,
+                });
+            });
         cx.notify();
     }
 
@@ -1287,6 +1429,11 @@ impl TuxLensApp {
         }
 
         if key != "escape" {
+            return;
+        }
+        if self.compact && self.picker.is_none() && matches!(self.modal, Modal::None) {
+            self.toggle_compact_mode(window, cx);
+            cx.stop_propagation();
             return;
         }
         if self.picker.is_some() {
@@ -1491,6 +1638,70 @@ impl TuxLensApp {
                     .child(self.app_rows.len().to_string()),
             );
 
+        let services_active = self.view == MainView::Services;
+        let services_color = theme::violet();
+        let services_meta = if self.services_loading && !self.services_loaded {
+            "…".to_string()
+        } else if self.services_error.is_some() {
+            "!".to_string()
+        } else if !self.services_loaded {
+            "—".to_string()
+        } else {
+            self.services
+                .iter()
+                .filter(|service| service.is_running())
+                .count()
+                .to_string()
+        };
+        let services_row = div()
+            .id("nav-services")
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .h(px(36.))
+            .px(px(10.))
+            .rounded(px(9.))
+            .cursor_pointer()
+            .bg(if services_active {
+                services_color.opacity(0.13)
+            } else {
+                rgba(0x00000000).into()
+            })
+            .hover(|style| style.bg(theme::surface().opacity(0.8)))
+            .on_click(cx.listener(|this, _, _, cx| this.set_view(MainView::Services, cx)))
+            .child(icon(
+                "server",
+                16.,
+                if services_active {
+                    services_color
+                } else {
+                    theme::text_dim()
+                },
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if services_active {
+                        theme::text()
+                    } else {
+                        theme::text_dim()
+                    })
+                    .child(i18n::tr("系统服务", "Services")),
+            )
+            .child(
+                div()
+                    .font_family(theme::FONT_MONO)
+                    .text_size(px(11.))
+                    .text_color(if services_active {
+                        services_color
+                    } else {
+                        theme::text_muted()
+                    })
+                    .child(services_meta),
+            );
+
         body = body.child(
             div()
                 .flex()
@@ -1498,7 +1709,8 @@ impl TuxLensApp {
                 .gap(px(4.))
                 .child(section_caption(i18n::tr("总览", "Overview")))
                 .child(all_row)
-                .child(apps_row),
+                .child(apps_row)
+                .child(services_row),
         );
 
         // --- Hardware pages -----------------------------------------------
@@ -1901,6 +2113,17 @@ impl TuxLensApp {
                 ),
             ),
             MainView::Device(page) => (page.label().to_string(), self.device_subtitle(page)),
+            MainView::Services => (
+                i18n::tr("系统服务", "Services").to_string(),
+                tf!(
+                    "{} 个服务 · {} · 控制操作需显式确认",
+                    "{} services · {} · control actions require explicit confirmation",
+                    self.services.len(),
+                    crate::services::detect_manager()
+                        .map(|manager| manager.label())
+                        .unwrap_or("systemd / OpenRC")
+                ),
+            ),
             MainView::List => (self.header_title(), self.header_subtitle()),
         };
         let current_group = if self.view == MainView::List {
@@ -1968,7 +2191,7 @@ impl TuxLensApp {
             .flex()
             .items_center()
             .gap(px(8.))
-            .w(px(292.))
+            .w(px(232.))
             .h(px(36.))
             .px(px(11.))
             .rounded(px(10.))
@@ -2014,6 +2237,7 @@ impl TuxLensApp {
                     MainView::Overview => 1,
                     MainView::Apps => 2,
                     MainView::Device(_) => 3,
+                    MainView::Services => 4,
                 };
                 div()
                     .id(("view-tab", view_id))
@@ -2021,7 +2245,7 @@ impl TuxLensApp {
                     .items_center()
                     .gap(px(6.))
                     .h(px(28.))
-                    .px(px(12.))
+                    .px(px(10.))
                     .rounded(px(7.))
                     .cursor_pointer()
                     .bg(if active {
@@ -2105,6 +2329,8 @@ impl TuxLensApp {
                     })
                     .child(icon(name, 15., color))
             };
+        let compact_button = icon_action("toggle-compact", "box", theme::text_dim())
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_compact_mode(window, cx)));
         let pause_button = icon_action(
             "toggle-pause",
             if self.paused { "play" } else { "pause" },
@@ -2136,10 +2362,11 @@ impl TuxLensApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(8.))
                     .flex_shrink_0()
                     .child(search_box)
                     .child(view_switch)
+                    .child(compact_button)
                     .child(pause_button)
                     .child(refresh_button)
                     .child(settings_button),
@@ -2147,7 +2374,14 @@ impl TuxLensApp {
             .into_any_element()
     }
 
-    fn render_metrics(&self) -> AnyElement {
+    fn metric_cards(
+        &self,
+    ) -> (
+        Stateful<gpui::Div>,
+        Stateful<gpui::Div>,
+        Stateful<gpui::Div>,
+        Stateful<gpui::Div>,
+    ) {
         let snap = &self.snapshot;
 
         // --- CPU card ------------------------------------------------------
@@ -2350,6 +2584,11 @@ impl TuxLensApp {
                 ),
         );
 
+        (cpu_card, mem_card, net_card, load_card)
+    }
+
+    fn render_metrics(&self) -> AnyElement {
+        let (cpu_card, mem_card, net_card, load_card) = self.metric_cards();
         div()
             .flex()
             .items_stretch()
@@ -2365,6 +2604,156 @@ impl TuxLensApp {
             .into_any_element()
     }
 
+    fn toggle_compact_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.compact = !self.compact;
+        self.modal = Modal::None;
+        self.picker = None;
+        if self.compact {
+            self.normal_window_size = Some(window.bounds().size);
+            window.resize(size(px(780.), px(450.)));
+        } else if let Some(previous) = self.normal_window_size.take() {
+            window.resize(previous);
+        }
+        window.focus(&self.root_focus, cx);
+        cx.notify();
+    }
+
+    fn render_compact(&self, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
+        let snap = &self.snapshot;
+        let host = if snap.hostname.is_empty() {
+            "Linux"
+        } else {
+            snap.hostname.as_str()
+        };
+        let header_button =
+            |id: &'static str, name: &'static str, color: Hsla| -> Stateful<gpui::Div> {
+                div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(32.))
+                    .h(px(32.))
+                    .rounded(px(9.))
+                    .bg(theme::surface())
+                    .border_1()
+                    .border_color(theme::border())
+                    .cursor_pointer()
+                    .hover(|style| {
+                        style
+                            .bg(theme::surface_hi())
+                            .border_color(theme::border_strong())
+                    })
+                    .child(icon(name, 14., color))
+            };
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .h(px(52.))
+            .px(px(14.))
+            .flex_shrink_0()
+            .bg(theme::bg())
+            .border_b_1()
+            .border_color(theme::border_soft())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .min_w(px(0.))
+                    .child(icon_tile("box", theme::accent(), 28., 15.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::text())
+                                    .child(i18n::tr(
+                                        "TuxLens · 精简视图",
+                                        "TuxLens · Compact View",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme::text_muted())
+                                    .truncate()
+                                    .child(format!(
+                                        "{host} · {} · {:.1}% CPU · {}",
+                                        process_count(snap.processes.len()),
+                                        snap.cpu_usage,
+                                        format_bytes(snap.mem_used)
+                                    )),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        header_button("compact-refresh", "refresh", theme::text_dim())
+                            .on_click(cx.listener(|this, _, _, cx| this.manual_refresh(cx))),
+                    )
+                    .child(
+                        header_button("compact-settings", "sliders", theme::text_dim()).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.open_settings_window(window, cx)
+                            }),
+                        ),
+                    )
+                    .child(
+                        header_button("compact-expand", "layers", theme::accent_hi()).on_click(
+                            cx.listener(|this, _, window, cx| this.toggle_compact_mode(window, cx)),
+                        ),
+                    ),
+            );
+
+        let (cpu_card, mem_card, net_card, load_card) = self.metric_cards();
+        let metrics = div()
+            .grid()
+            .grid_cols(2)
+            .gap(px(10.))
+            .w_full()
+            .p(px(14.))
+            .child(cpu_card)
+            .child(mem_card)
+            .child(net_card)
+            .child(load_card);
+
+        div()
+            .id("tuxlens-compact-root")
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .track_focus(&self.root_focus)
+            .bg(theme::bg())
+            .text_color(theme::text())
+            .font_family(theme::FONT_SANS)
+            .text_size(px(13.))
+            .line_height(px(20.))
+            .overflow_hidden()
+            .on_key_down(cx.listener(Self::handle_root_key_down))
+            .child(header)
+            .child(
+                div()
+                    .id("compact-metrics-scroll")
+                    .flex()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .justify_center()
+                    .overflow_y_scroll()
+                    .child(div().w_full().max_w(px(920.)).child(metrics)),
+            )
+    }
     // -----------------------------------------------------------------------
     // Render: process list
     // -----------------------------------------------------------------------
@@ -4082,6 +4471,95 @@ impl TuxLensApp {
                 )),
         );
 
+        // Per-thread breakdown (sampled only for the selected process).
+        let mut thread_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .px(px(16.))
+            .pt(px(16.))
+            .child(section_caption(&tf!(
+                "线程 · {} 个",
+                "Threads · {}",
+                process.threads
+            )));
+        if process.thread_list.is_empty() {
+            thread_section = thread_section.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(theme::text_muted())
+                    .child(i18n::tr("正在读取线程明细…", "Reading thread details…")),
+            );
+        } else {
+            let shown = 24usize;
+            for thread in process.thread_list.iter().take(shown) {
+                let cpu_color = if thread.cpu_percent >= 50.0 {
+                    theme::rose()
+                } else {
+                    theme::cpu()
+                };
+                thread_section = thread_section.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .h(px(26.))
+                        .px(px(8.))
+                        .rounded(px(7.))
+                        .bg(theme::surface().opacity(0.55))
+                        .border_1()
+                        .border_color(theme::border_soft())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(theme::text_dim())
+                                .child(thread.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .font_family(theme::FONT_MONO)
+                                .text_size(px(9.5))
+                                .text_color(theme::text_faint())
+                                .child(format!("TID {}", thread.tid)),
+                        )
+                        .child(
+                            div()
+                                .w(px(14.))
+                                .text_center()
+                                .font_family(theme::FONT_MONO)
+                                .text_size(px(10.))
+                                .text_color(theme::text_muted())
+                                .child(thread.state.to_string()),
+                        )
+                        .child(
+                            div()
+                                .w(px(46.))
+                                .text_right()
+                                .font_family(theme::FONT_MONO)
+                                .text_size(px(10.5))
+                                .text_color(cpu_color)
+                                .child(format!("{:.1}%", thread.cpu_percent)),
+                        ),
+                );
+            }
+            if process.thread_list.len() > shown {
+                thread_section = thread_section.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(theme::text_muted())
+                        .child(tf!(
+                            "另有 {} 个线程未显示（按 CPU 排序）",
+                            "{} more threads hidden (sorted by CPU)",
+                            process.thread_list.len() - shown
+                        )),
+                );
+            }
+        }
+        panel = panel.child(thread_section);
+
         // Memory breakdown.
         let pss = process.pss_bytes;
         let mem_total_for_bar = (process.rss_bytes.max(1)) as f32;
@@ -4329,53 +4807,60 @@ impl TuxLensApp {
         }
         self.ensure_editor_inputs(cx);
 
-        let main_area = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w(px(0.))
-            .h_full()
-            .child(self.render_header(cx))
-            .child(self.render_metrics())
-            .when(self.view == MainView::List, |el| {
-                el.child(self.render_table_toolbar(cx))
-                    .child(self.render_list(cx))
-            })
-            .when(self.view == MainView::Overview, |el| {
-                el.child(self.render_overview(cx))
-            })
-            .when(self.view == MainView::Apps, |el| {
-                el.child(self.render_apps(cx))
-            })
-            .when(matches!(self.view, MainView::Device(_)), |el| {
-                el.child(self.render_device_view(cx))
-            });
+        let mut root = if self.compact {
+            self.render_compact(cx)
+        } else {
+            let main_area = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.))
+                .h_full()
+                .child(self.render_header(cx))
+                .child(self.render_metrics())
+                .when(self.view == MainView::List, |el| {
+                    el.child(self.render_table_toolbar(cx))
+                        .child(self.render_list(cx))
+                })
+                .when(self.view == MainView::Overview, |el| {
+                    el.child(self.render_overview(cx))
+                })
+                .when(self.view == MainView::Apps, |el| {
+                    el.child(self.render_apps(cx))
+                })
+                .when(matches!(self.view, MainView::Device(_)), |el| {
+                    el.child(self.render_device_view(cx))
+                })
+                .when(self.view == MainView::Services, |el| {
+                    el.child(self.render_services(cx))
+                });
 
-        let workspace = div()
-            .flex()
-            .flex_1()
-            .min_w(px(0.))
-            .min_h(px(0.))
-            .h_full()
-            .overflow_hidden()
-            .child(main_area)
-            .when(self.detail_open, |el| el.child(self.render_detail(cx)));
+            let workspace = div()
+                .flex()
+                .flex_1()
+                .min_w(px(0.))
+                .min_h(px(0.))
+                .h_full()
+                .overflow_hidden()
+                .child(main_area)
+                .when(self.detail_open, |el| el.child(self.render_detail(cx)));
 
-        let mut root = div()
-            .id("tuxlens-root")
-            .relative()
-            .flex()
-            .size_full()
-            .track_focus(&self.root_focus)
-            .bg(theme::bg())
-            .text_color(theme::text())
-            .font_family(theme::FONT_SANS)
-            .text_size(px(13.))
-            .line_height(px(20.))
-            .overflow_hidden()
-            .on_key_down(cx.listener(Self::handle_root_key_down))
-            .child(self.render_sidebar(cx))
-            .child(workspace);
+            div()
+                .id("tuxlens-root")
+                .relative()
+                .flex()
+                .size_full()
+                .track_focus(&self.root_focus)
+                .bg(theme::bg())
+                .text_color(theme::text())
+                .font_family(theme::FONT_SANS)
+                .text_size(px(13.))
+                .line_height(px(20.))
+                .overflow_hidden()
+                .on_key_down(cx.listener(Self::handle_root_key_down))
+                .child(self.render_sidebar(cx))
+                .child(workspace)
+        };
 
         // Only one full-window overlay is attached at a time.  When an option
         // picker is open it replaces the editor overlay visually; the editor
@@ -4511,6 +4996,22 @@ fn spawn_snapshot_poller(cx: &mut Context<TuxLensApp>, rx: Receiver<SystemSnapsh
             });
             if result.is_err() {
                 break;
+            }
+        }
+    })
+}
+
+fn spawn_services_poller(cx: &mut Context<TuxLensApp>, rx: Receiver<ServiceMessage>) -> Task<()> {
+    cx.spawn(async move |this, cx| {
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            while let Ok(message) = rx.try_recv() {
+                let result = this.update(cx, |this, cx| this.on_service_message(message, cx));
+                if result.is_err() {
+                    return;
+                }
             }
         }
     })

@@ -501,6 +501,7 @@ impl TuxLensApp {
             }
             Modal::ConfirmDeleteGroup { .. }
             | Modal::ConfirmSignal { .. }
+            | Modal::ConfirmService { .. }
             | Modal::ProcessOptions(_)
             | Modal::None => {}
         }
@@ -945,7 +946,175 @@ impl TuxLensApp {
                 action,
             } => Some(self.render_confirm_signal(pids, target, *is_app, *action, vw, cx)),
             Modal::ProcessOptions(state) => Some(self.render_process_options(state, vw, vh, cx)),
+            Modal::ConfirmService { service, action } => {
+                Some(self.render_confirm_service(service, *action, vw, cx))
+            }
         }
+    }
+
+    fn render_confirm_service(
+        &self,
+        service: &ServiceInfo,
+        action: ServiceAction,
+        vw: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let color = match action {
+            ServiceAction::Start => theme::lime(),
+            ServiceAction::Stop => theme::warning(),
+            ServiceAction::Restart => theme::accent(),
+            ServiceAction::Enable => theme::accent(),
+            ServiceAction::Disable => theme::text_dim(),
+        };
+        let title = action.confirm_title(&service.name);
+        let detail = format!(
+            "{} · {} · {}",
+            service.manager.label(),
+            service.scope.label(),
+            service.name
+        );
+        let warning = match action {
+            ServiceAction::Start | ServiceAction::Stop | ServiceAction::Restart => {
+                if service.scope == ServiceScope::System {
+                    i18n::tr(
+                        "服务状态会立即改变；控制系统服务通常需要管理员授权，可能弹出 polkit 认证窗口。",
+                        "The service state changes immediately. Controlling system services usually requires administrator authorization and may open a polkit prompt.",
+                    )
+                } else {
+                    i18n::tr(
+                        "服务状态会立即改变，只影响当前用户会话。",
+                        "The service state changes immediately and only affects the current user session.",
+                    )
+                }
+            }
+            ServiceAction::Enable | ServiceAction::Disable => {
+                if service.scope == ServiceScope::System {
+                    i18n::tr(
+                        "开机自启设置会立即更新；修改系统服务通常需要管理员授权。",
+                        "The boot-time enablement changes immediately. Modifying system services usually requires administrator authorization.",
+                    )
+                } else {
+                    i18n::tr(
+                        "用户服务的自启设置会立即更新。",
+                        "The user service enablement changes immediately.",
+                    )
+                }
+            }
+        };
+        let card = div()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(11.))
+                    .px(px(22.))
+                    .py(px(16.))
+                    .border_b_1()
+                    .border_color(theme::border_soft())
+                    .child(icon_tile(action.icon(), color, 34., 17.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::text())
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme::text_muted())
+                                    .truncate()
+                                    .child(detail),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("close-confirm-service")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(30.))
+                            .h(px(30.))
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme::surface_hi()))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
+                            )
+                            .child(icon("x", 15., theme::text_muted())),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .px(px(22.))
+                    .py(px(16.))
+                    .child(
+                        div()
+                            .p(px(12.))
+                            .rounded(px(10.))
+                            .bg(color.opacity(0.08))
+                            .border_1()
+                            .border_color(color.opacity(0.22))
+                            .text_size(px(12.))
+                            .line_height(px(18.))
+                            .text_color(theme::text_dim())
+                            .child(warning),
+                    )
+                    .when(!service.description.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme::text_muted())
+                                .child(service.description.clone()),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .px(px(22.))
+                    .py(px(14.))
+                    .border_t_1()
+                    .border_color(theme::border_soft())
+                    .child(ghost_small_button(
+                        "cancel-confirm-service",
+                        "x",
+                        i18n::tr("取消", "Cancel"),
+                        cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
+                    ))
+                    .child(
+                        div()
+                            .id("apply-confirm-service")
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .h(px(30.))
+                            .px(px(12.))
+                            .rounded(px(8.))
+                            .bg(color)
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::on_accent())
+                            .hover(|style| style.opacity(0.88))
+                            .on_click(cx.listener(|this, _, _, cx| this.execute_service_action(cx)))
+                            .child(icon(action.icon(), 12., theme::on_accent()))
+                            .child(action.label()),
+                    ),
+            );
+        Self::overlay_shell("confirm-service", card, 440., vw)
     }
 
     fn render_confirm_signal(

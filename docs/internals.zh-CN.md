@@ -6,11 +6,11 @@
 
 ## 设计原则
 
-1. **仅 Linux，不调用外部命令。** 所有指标和进程属性来自 `/proc`、`/etc/os-release` 或 libc；不调用 `ps`、`top`、`lsof`，也没有特权 Helper 守护进程。
+1. **仅 Linux，指标采集不调用外部命令。** 所有指标和进程属性来自 `/proc`、`/sys`、`/etc/os-release` 或 libc；不调用 `ps`、`top`、`lsof`，也没有特权 Helper 守护进程。唯一的外部命令是发行版自带的 `systemctl`、`rc-status`、`rc-service` 与 `rc-update`，且只由按需打开的系统服务页在页面打开、刷新或执行已确认操作时于后台线程调用。
 2. **分组逻辑与 UI 解耦。** 规则、条件树、引用和求值都位于 `src/model.rs`，不依赖 GPUI 类型，可以独立单元测试和扩展。
 3. **所有分类共用一套求值引擎。** 内置分类、自定义动态分组、静态分组、分组引用和规则引用全部通过 `GroupEvaluator` 解析。
 4. **默认实时。** 成员计数、规则预览和编辑器草稿预览每次都从最新快照重新计算，不保存陈旧计数器。
-5. **只读采样，显式控制。** 指标采集从不修改系统。信号、Nice 与 CPU 亲和性只在用户显式点击并确认后，通过 libc 直接发送，且仅作用于同一用户的进程；没有助手守护进程，也没有提权逻辑。
+5. **只读采样，显式控制。** 指标采集从不修改系统。信号、Nice 与 CPU 亲和性只在用户显式点击并确认后，通过 libc 直接发送，且仅作用于同一用户的进程；服务的启动 / 停止 / 重启 / 启用 / 禁用同样只在确认后通过系统服务管理器执行。没有捆绑助手守护进程，也没有提权逻辑。
 6. **运行期主题与本地化。** 颜色全部通过语义化的 `theme::*()` 令牌解析，由深色 / 浅色两套调色板驱动；界面文字统一走 `i18n::tr(zh, en)` / `tf!`。切换全局状态并通知窗口后，下一帧即可换色、换语言，无需重启。
 
 ## 项目结构
@@ -20,21 +20,22 @@ src/
   main.rs              窗口入口、资源加载、图标、键位绑定、初始焦点
   model.rs             领域类型、规则、条件树、内置规则、求值器、搜索、本地化摘要与测试
   system.rs            Linux 采集器：/proc 解析、进程分类、速率差分与测试
-  devices.rs           sysfs / proc 硬件采样：CPU 拓扑 / 频率 / 温度、内存扩展字段、GPU、NPU、磁盘、网络、电池与测试
+  devices.rs           sysfs / proc 硬件采样：CPU 拓扑 / 频率 / 基础频率 / 缓存、风扇 / 温度、进程 / 线程 / 句柄计数、内存扩展字段、GPU、NPU、磁盘（含 I/O 利用率）、网络（含无线信号）、电池与测试
   apps.rs              .desktop 解析、Flatpak / systemd 应用识别与按应用分组、测试
   process_ctl.rs       libc 信号、Nice 值与 CPU 亲和性、测试
   store.rs             XDG 配置路径、分组 / 规则加载保存、加载清洗、示例分组与测试
   settings.rs          主题 / 语言偏好、settings.json 持久化、KDE/GTK/GNOME 与区域设置检测、SettingsController 与测试
   rules.rs             共享 RulesController（自定义规则持久化、引用计数、校验）与测试
+  services.rs          systemd / OpenRC 服务列表、命令执行、确认操作辅助与解析测试
   settings_window.rs   独立分标签设置窗口（外观 / 语言 / 自定义规则、规则编辑器与类型选择叠加层、状态、错误提示、完成按钮与打开关于的版本信息）
   about.rs             独立关于窗口、版本 / 作者 / 许可常量、上游地址打开与复制、测试
   i18n.rs              运行期 Language（Zh/En）、tr(zh, en)、tf! 格式化宏与复数辅助
   text_input.rs        单行文本输入实体（基于 GPUI 官方 input 示例精简），随主题着色并支持更新占位文本
   theme.rs             深色 / 浅色调色板、Appearance 全局、语义化颜色令牌、预览、字体
   widgets.rs           图标、图标块、进度条、折线图、双线网络图、核心活跃条
-  app.rs               应用状态、采样 / 轮询、顶栏、指标、列表、总览、详情面板、设置窗口句柄、快捷键
-  app/modals.rs        分组编辑器（条件树 + 静态成员）、删除确认、信号确认、进程选项、选项选择器、语言实时刷新
-  app/monitor.rs       应用页与应用详情面板、硬件页面（处理器 / 内存 / 显卡 / NPU / 存储 / 网络 / 电池）、进程与应用操作按钮
+  app.rs               应用状态、采样 / 轮询、服务轮询、顶栏、指标、精简视图、列表、总览、详情面板（含线程）、设置窗口句柄、快捷键
+  app/modals.rs        分组编辑器（条件树 + 静态成员）、删除确认、信号确认、服务操作确认、进程选项、选项选择器、语言实时刷新
+  app/monitor.rs       应用页与应用详情面板、硬件页面（处理器 / 内存 / 显卡 / NPU / 存储 / 网络 / 电池 / 散热）、系统服务页、进程 / 应用 / 服务操作按钮
 assets/icons/*.svg     内嵌图标，通过 currentColor 着色
 assets/tuxlens*.svg/png 应用图标（assets/tuxlens.png 为内嵌与打包使用的图标）
 packaging/             me.whynbnb.tuxlens.desktop、AppStream 元数据、install.sh、发布 / 打包脚本与 arch/PKGBUILD
@@ -54,12 +55,14 @@ docs/                  双语手册（本文件 + features）与截图
 ```
 
 - 后台线程 `tuxlens-sampler` 持有带状态的 `Collector`。
-- 每次采样读取系统计数器，与上一次采样做差分，调用 `DeviceSampler::sample(dt)` 获取硬件快照（CPU 扩展、GPU、NPU、磁盘、网络接口、电池），再通过 `mpsc` channel 把完整的 `SystemSnapshot` 发给 UI。
+- 每次采样读取系统计数器，与上一次采样做差分，调用 `DeviceSampler::sample(dt)` 获取硬件快照（CPU 扩展含风扇 / 缓存 / 进程 / 线程 / 句柄计数、GPU、NPU、磁盘、网络接口、电池），再通过 `mpsc` channel 把完整的 `SystemSnapshot` 发给 UI。
 - 第一次采样立即发送（没有速率差值）；约 280 ms 后进行第二次采样，让 CPU 百分比尽快有值；之后每秒采样一次。
 - UI 轮询是 GPUI 异步任务，每 160 ms 唤醒一次，清空 channel 并只保留最新快照。随后更新历史曲线（CPU、内存、负载、网络、磁盘、第一块 GPU 使用率）、重算所有分组与分类成员、重建筛选 / 排序后的行列表与按应用汇总行（`apps::build_app_groups`），并在分组或规则编辑器打开时刷新实时预览。
 - `AppIndex::load()` 在启动时扫描一次 `.desktop` 文件（XDG 数据目录、Flatpak 导出、Snap 桌面目录）。应用行根据最新快照与当前搜索文本重建；名称、说明与标识符按语言分别保存，因此切换界面语言时无需重新扫描。
 - 暂停时 UI 丢弃到达的快照，但采样线程继续运行，因此差分计数器保持有效，恢复后不会出现尖峰。
-- 选中进程时会把 PID 写入共享的 `Arc<Mutex<Option<u32>>>` 并发送唤醒信号；下一次采样只针对该进程额外读取 `smaps_rollup` 与统计 `/proc/PID/fd`，避免每秒对所有进程做昂贵读取。
+- 选中进程时会把 PID 写入共享的 `Arc<Mutex<Option<u32>>>` 并发送唤醒信号；下一次采样只针对该进程额外读取 `smaps_rollup`、统计 `/proc/PID/fd`，并读取 `/proc/PID/task/*/stat` 生成每线程 CPU 明细，避免每秒对所有进程做昂贵读取。切换选中 PID 时会清空线程 tick 缓存。
+- 系统服务按需读取：`refresh_services()` 启动 `tuxlens-services` 线程执行 `services::load_services()`，并通过 `mpsc` channel 发送 `ServiceMessage`；`spawn_services_poller` 每 120 ms 轮询该 channel，更新缓存的服务列表、错误与加载状态。确认后的操作会启动 `tuxlens-service-action` 线程并发送 `ServiceMessage::Action` 结果，界面用 Toast 报告并自动刷新列表。服务页关闭时不会轮询任何内容。
+- 精简视图只是主窗口的界面状态：采样、历史与服务保持运行，渲染树把侧栏 / 工作区替换为最小顶栏与 2×2 网格的现有指标卡。进入精简视图会请求 780 × 450 的窗口尺寸，退出时恢复保存的尺寸；Wayland 下合成器可能保持当前尺寸，此时精简面板居中显示。
 - 点击刷新会发送唤醒信号；采样线程排空多余的唤醒信号后立即采样。
 - `SettingsController` 是在主窗口之前创建的共享 GPUI `Entity`。它加载 `settings.json`、检测系统外观 / 区域设置、应用 `theme` 与 `i18n` 全局状态，并运行一个前台轮询任务（每 1.8 秒），让“跟随系统”持续响应桌面变化。主窗口、设置窗口与关于窗口都观察它。语言变化时主窗口标记 `language_dirty`，下一次渲染会更新输入框占位文本，并通过 `modals::refresh_language` 就地重建打开的选项选择器，同时保留其搜索内容。关于窗口显示两位界面版本（`about::VERSION`），通过 `xdg-open` 打开上游地址（失败时回退 `gio open`），并支持用 GPUI 剪贴板复制链接。
 - `RulesController` 是在 `TuxLensApp::new` 中根据已加载状态创建的共享 GPUI `Entity`。它拥有持久化的用户规则以及主窗口分组的一份镜像（在分组保存、删除、加入进程后同步），让设置窗口的**自定义规则**标签页可以独立计算引用次数并写入 `groups.json`。规则变化会通知控制器；主窗口观察它、替换 `saved_rules`、重算成员关系并重绘。每次重建视图还会把最新进程列表镜像到 `Arc<Mutex<Vec<ProcessInfo>>>`，供设置窗口的规则编辑器显示当前快照预览，而无需共享采样线程。
@@ -69,6 +72,7 @@ docs/                  双语手册（本文件 + features）与截图
 | 数据 | 来源 |
 | --- | --- |
 | CPU 总计与每核时间 | `/proc/stat`（`cpu` 与 `cpuN` 行：user/nice/system/idle/iowait/irq/softirq/steal） |
+| 系统进程 / 线程 / 句柄计数 | `/proc` 中的数字目录、`/proc/loadavg`（`/` 后的调度实体总数）、`/proc/sys/fs/file-nr`（已分配文件句柄） |
 | 内存、缓存、Swap | `/proc/meminfo`（`MemTotal`、`MemAvailable`、`MemFree`、`Buffers`、`Cached`、`SReclaimable`、`Shmem`、`SwapTotal`、`SwapFree`） |
 | 负载均值 | `/proc/loadavg` |
 | 运行时间 / 启动时刻 | `/proc/uptime` |
@@ -84,17 +88,19 @@ docs/                  双语手册（本文件 + features）与截图
 | 选中进程详情 | `/proc/PID/smaps_rollup`（`Pss`、`SwapPss`）与 `/proc/PID/fd` 条目数 |
 | 主机信息 | `gethostname` / `/etc/hostname`、`/etc/os-release`、`/proc/sys/kernel/osrelease`、`/proc/cpuinfo` |
 | 时钟滴答 / 页大小 | `sysconf(_SC_CLK_TCK)`、`sysconf(_SC_PAGESIZE)` |
-| CPU 拓扑、频率、温度 | `/proc/cpuinfo`（`physical id`、`core id`、flags）、`/sys/devices/system/cpu/cpu*/cpufreq/{scaling_cur_freq,cpuinfo_max_freq}`、`/sys/class/hwmon/hwmon*/{name,temp*_input,temp*_label}` |
+| CPU 拓扑、频率、温度、风扇、缓存 | `/proc/cpuinfo`（`physical id`、`core id`、flags）、`/sys/devices/system/cpu/cpu*/cpufreq/{scaling_cur_freq,cpuinfo_max_freq,base_frequency}`、`/sys/devices/system/cpu/cpu0/cache/index*/{level,type,size}`、`/sys/class/hwmon/hwmon*/{name,temp*_input,temp*_label,fan*_input,fan*_label}` |
 | 内存扩展字段 | `/proc/meminfo`（`Buffers`、`Shmem`、`Slab`、`SReclaimable`、`SwapCached`、`Dirty`、`Writeback`、`AnonPages`） |
 | 显卡 | `/sys/class/drm/card*/device/{uevent,gpu_busy_percent,mem_info_vram_*,mem_info_gtt_*,pp_dpm_mclk}` 与驱动符号链接、`device/hwmon/*/{temp1_input,power1_average,power1_input,power1_cap,freq1_input}`，可选 `/proc/driver/nvidia/gpus/*/information` 读取 NVIDIA 型号 |
 | NPU | `/sys/class/accel/accel*/device/{uevent,power/runtime_status,power/runtime_suspended_time}` |
-| 每设备磁盘详情 | `/sys/block/*/{size,removable,ro,queue/rotational,stat,device/model,device/device/current_link_speed}`、`/proc/mounts` |
-| 每接口网络详情 | `/sys/class/net/*/{operstate,speed,address,mtu,type,wireless,bridge,device}`、`/proc/net/dev`、`getifaddrs`（IPv4/IPv6） |
+| 每设备磁盘详情 | `/sys/block/*/{size,removable,ro,queue/rotational,stat,device/model,device/device/current_link_speed}`、`/proc/mounts`；`stat` 第 10 个字段（`io_ticks`）用于计算采样周期的 I/O 利用率 |
+| 每接口网络详情 | `/sys/class/net/*/{operstate,speed,address,mtu,type,wireless,bridge,device}`、`/proc/net/dev`、`/proc/net/wireless`（Wi-Fi 链路质量 / 信号 / 噪声）、`getifaddrs`（IPv4/IPv6） |
 | 电池 | `/sys/class/power_supply/*` 中 `type=Battery`（`capacity`、`status`、`power_now` 或 `current_now × voltage_now`、`energy_*` / `charge_* × voltage_now`、`temp`、`cycle_count`、`technology`、制造商 / 型号） |
 | 应用 | `$XDG_DATA_HOME/applications`、`$XDG_DATA_DIRS/*/applications`、Flatpak 导出目录与 `/var/lib/snapd/desktop/applications` 下的 `.desktop`；systemd cgroup / `flatpak run` 中的 Flatpak ID；systemd `app-*.scope` cgroup |
+| 每线程详情（选中进程） | `/proc/PID/task/*/stat`（comm、state、utime、stime、nice、priority、starttime） |
 | 进程控制 | 通过 libc 调用 `kill(2)`、`setpriority(PRIO_PROCESS)`、`sched_getaffinity` / `sched_setaffinity` |
+| 系统服务 | `systemctl [--user] list-units\|list-unit-files\|start\|stop\|restart\|enable\|disable`、`rc-status --all`、`rc-service`、`rc-update`（在后台线程执行），通过 `/etc/runlevels` 判断 OpenRC 启用状态 |
 
-进程 CPU 百分比公式为 `进程 tick 差值 / 全部 CPU tick 差值 × 逻辑核数 × 100`，因此 100% 表示一个逻辑核满载。通过比较 `starttime` 识别 PID 复用；启动时间不一致时重置差值。进程磁盘速率 = 字节差值 / 两次采样的实际时间间隔。
+进程 CPU 百分比公式为 `进程 tick 差值 / 全部 CPU tick 差值 × 逻辑核数 × 100`，因此 100% 表示一个逻辑核满载。每线程百分比在选中进程时按同一公式作用于 `/proc/PID/task/TID/stat`。通过比较 `starttime` 识别 PID 复用；启动时间不一致时重置差值。进程磁盘速率 = 字节差值 / 两次采样的实际时间间隔；设备 I/O 利用率 = `io_ticks` 差值 / 采样间隔毫秒数。
 
 ## 数据模型与 JSON 结构
 
@@ -209,7 +215,7 @@ docs/                  双语手册（本文件 + features）与截图
 
 ### 加载清洗与初始数据
 
-- 若 `groups.json` 不存在，会在内存中构造四个示例分组（见 [功能文档 § 持久化](features.zh-CN.md#13-持久化)），首次保存后才写入文件。
+- 若 `groups.json` 不存在，会在内存中构造四个示例分组（见 [功能文档 § 持久化](features.zh-CN.md#15-持久化)），首次保存后才写入文件。
 - 加载时会规范化分组：根条件不是 `group` 就包一层；空名称、空图标补默认值；丢弃重复的分组 ID 与规则 ID。
 - 任何与内置 ID 冲突的自定义规则都会被丢弃，内置规则始终优先。
 - JSON 损坏时记录日志并保留原文件，本次运行以空分组与空规则启动。
@@ -331,7 +337,7 @@ ID 由 `Uuid::from_u128(0x7475786c_0000_4000_8000_000000000000 + index)` 生成�
 
 ```bash
 cargo run                     # debug 构建
-cargo test                    # 45 个单元测试
+cargo test                    # 52 个单元测试
 cargo check                   # 无 warning
 cargo build --release         # 优化构建：target/release/tuxlens
 ./packaging/install.sh        # 构建并安装到当前用户
@@ -348,7 +354,7 @@ cargo build --release         # 优化构建：target/release/tuxlens
   - `build-pacman.sh` — 把安装内容放到 `packaging/arch/PKGBUILD` 旁，替换 `pkgver` / `pkgrel` / `arch`，以普通用户身份运行 `makepkg --force --noconfirm --cleanbuild` 并设置 `PKGDEST=dist`。输出：`dist/me.whynbnb.tuxlens-<版本>-<rel>-<架构>.pkg.tar.zst`。运行时依赖为 `glibc`、`gcc-libs`、`libxcb`、`libxkbcommon`、`libxkbcommon-x11`、`libglvnd`、`vulkan-icd-loader` 与 `wayland`；该包 `provides` / `conflicts` `tuxlens`。
   - 脚本最后写入 `dist/SHA256SUMS`。可用环境变量 `VERSION`、`PKGREL` 覆盖 `Cargo.toml` 中的版本与打包修订号（默认 `1`）。升级版本时请同步 `Cargo.toml` 版本、`packaging/me.whynbnb.tuxlens.metainfo.xml` 的 `<release>` 条目以及 `packaging/arch/PKGBUILD` 的默认值。
 - **CI 流程。** `.github/workflows/release.yml` 由 `v*` 标签触发：Ubuntu 24.04 任务校验桌面文件与 AppStream 元数据后构建 AppImage 和 `.deb`；`archlinux:base-devel` 容器任务以非 root 用户构建 pacman 包；最终任务合并两组产物、重新生成 `SHA256SUMS` 并上传到 GitHub Release。在 Ubuntu 而不是 Arch 上构建 `.deb` / AppImage，可使它们的 glibc 需求保持在 runner 的基线版本。
-测试覆盖：通配符匹配、后代展开、硬排除、`OR` 下取反的正向包含、分组引用与循环、规则库引用与实时同步、内置分类、静态分组、加入进程语义（包括取反根下重复叶子）、空条件组 / 取反空组、失效引用、搜索语法与大小解析、JSON 往返（包括节点引用字段的 camelCase）、持久化清洗、设置序列化与偏好解析、KDE/GTK 主题检测与区域语言回退、`/proc` stat 解析（含优先级）、CPU 差分、磁盘过滤、分类示例、meminfo 解析与内存扩展字段、CPU 拓扑解析、GPU DPM 频率解析、网络类型分类、`.desktop` 解析、Flatpak / cgroup ID 提取、应用分组与过滤、自身 CPU 亲和性读取、对子进程真实发送 SIGSTOP / SIGCONT / SIGTERM，关于版本 / 上游地址与 `Cargo.toml` 的一致性，以及规则值校验。
+测试覆盖：通配符匹配、后代展开、硬排除、`OR` 下取反的正向包含、分组引用与循环、规则库引用与实时同步、内置分类、静态分组、加入进程语义（包括取反根下重复叶子）、空条件组 / 取反空组、失效引用、搜索语法与大小解析、JSON 往返（包括节点引用字段的 camelCase）、持久化清洗、设置序列化与偏好解析、KDE/GTK 主题检测与区域语言回退、`/proc` stat 解析（含优先级）、CPU 差分、磁盘过滤、分类示例、meminfo 解析与内存扩展字段、CPU 拓扑解析、缓存大小 / loadavg / 无线信号解析、GPU DPM 频率解析、网络类型分类、`.desktop` 解析、Flatpak / cgroup ID 提取、应用分组与过滤、自身 CPU 亲和性读取、对子进程真实发送 SIGSTOP / SIGCONT / SIGTERM，关于版本 / 上游地址与 `Cargo.toml` 的一致性，规则值校验，以及 systemd unit / unit-file / OpenRC `rc-status` 解析与服务状态辅助函数。
 
 ### Debug 演示钩子
 
@@ -369,14 +375,16 @@ Debug 构建（`debug_assertions`）支持环境变量 `TUXLENS_DEMO`，在启�
 | `about` | 打开独立关于窗口 |
 | `apps` | 打开应用页 |
 | `app-detail` | 打开应用页并在首次快照后选中第一个列出的应用 |
-| `cpu`、`memory`、`gpu`、`npu`、`storage`、`network`、`battery` | 打开对应硬件页面 |
+| `cpu`、`memory`、`gpu`、`npu`、`storage`、`network`、`battery`、`cooling`（或 `fans`） | 打开对应硬件页面 |
+| `services` | 打开系统服务页并开始加载真实的 systemd / OpenRC 服务列表 |
+| `compact` | 进入精简视图（用于在源码构建中截取精简面板） |
 | `select` | 首次快照后自动选中名称匹配的运行中进程（见下文） |
 | `process-options` | 选中进程（通过 `TUXLENS_SELECT`）并打开进程选项对话框 |
 | `signal` | 选中进程（通过 `TUXLENS_SELECT`）并打开“结束进程”确认框（不会确认执行） |
 
 `select` 配合 `TUXLENS_SELECT=<子串>`（默认 `firefox`）选择名称包含该子串、RSS 最大的非内核进程；配合 `TUXLENS_DEMO_SCROLL=<像素>` 可滚动详情面板用于截图。与 `TUXLENS_DEMO=...` 配合使用时，Debug 构建还支持 `TUXLENS_DEMO_SWITCH=en-light|en-dark|zh-light|zh-dark`：启动 1.5 秒后通过设置控制器切换语言与主题，同时保留当前演示界面状态（例如打开的选择器或设置窗口），用于验证实时换肤 / 换语言与选择器重建。演示数据不会自动落盘；如果从演示编辑器保存则会写入，建议实验时使用临时的 `XDG_CONFIG_HOME`。（`TUXLENS_DEMO_SWITCH` 会把模拟偏好写入 `settings.json`。）
 
-`docs/` 中的截图由上述钩子在 KDE Wayland 下生成。`main.png`、`overview.png`、`editor.png`、`rules.png`、`rule-editor.png`、`apps.png`、`cpu.png`、`gpu.png`、`storage.png`、`network.png`、`about.png` 为中文深色主题；`settings.png` 与 `main-en-light.png` 为英文浅色主题，并以活动窗口方式截取。中英文档共用同一组截图。
+`docs/` 中的截图由上述钩子在 KDE Wayland 下生成。`main.png`、`overview.png`、`editor.png`、`rules.png`、`rule-editor.png`、`apps.png`、`cpu.png`、`gpu.png`、`storage.png`、`network.png`、`services.png`、`cooling.png`、`compact.png`、`about.png` 为中文深色主题；`settings.png` 与 `main-en-light.png` 为英文浅色主题，并以活动窗口方式截取。中英文档共用同一组截图。
 
 ## 设计取舍与边界
 
@@ -389,7 +397,9 @@ Debug 构建（`debug_assertions`）支持环境变量 `TUXLENS_DEMO`，在启�
 - **为什么主题和语言用全局状态？** 所有视图本来就每一帧从 `theme::*()` 和 `i18n::tr` 重新构建元素树。一对进程级原子变量（当前调色板 + 当前语言）避免了把上下文对象穿透到数百个现有辅助函数与闭包中；切换主题或语言只需替换原子值并通知窗口。设置窗口通过 `theme::preview_palette` 预览两套调色板，而不改变当前生效主题。
 - **为什么自己解析 `.desktop`？** TuxLens 不依赖 GTK / GIO，因此应用页使用一个小型 `.desktop` 解析器，并在启动时缓存一次 XDG 目录扫描结果。匹配同时使用 Flatpak ID、systemd 应用作用域、可执行文件名与进程名；匹配不到桌面条目时按可执行文件生成合成行，保证自建启动器不会消失。
 - **没有守护进程的进程控制。** 信号、Nice 与亲和性直接通过 libc（`kill`、`setpriority`、`sched_getaffinity` / `sched_setaffinity`）调用。界面只在确认对话框之后执行，权限错误会以行内提示或 Toast 报告；刻意不引入 polkit 或 setuid 助手。因此操作只覆盖当前用户的进程，root 进程需要在 TuxLens 之外提权处理。
-- **为什么硬件页面采用尽力而为的数据采集？** Linux 的 GPU、NPU、电池与传感器通过各不相同的 sysfs 布局暴露。每个采集器都做防御式读取：文件缺失返回 `None`，页面显示空状态或 `—`，NPU 驱动没有暴露使用率接口时页面会明确说明。不执行任何外部探测命令。
+- **为什么硬件页面采用尽力而为的数据采集？** Linux 的 GPU、NPU、电池、风扇与传感器通过各不相同的 sysfs 布局暴露。每个采集器都做防御式读取：文件缺失返回 `None`，页面显示空状态或 `—`，NPU 驱动与散热页面在驱动没有暴露使用率 / 风扇接口时会明确说明。硬件页面不执行任何外部探测命令。
+- **为什么系统服务使用命令？** Linux 服务管理器的权威状态通过 D-Bus / 控制工具暴露，而不是可直接读取的文件，TuxLens 不引入额外的 D-Bus / polkit 客户端栈。因此服务页只在打开、刷新或确认操作后于后台线程调用 `systemctl` / `rc-status`，解析稳定的 `--no-legend --plain` 输出，并把授权交给桌面常规的 polkit 代理。TuxLens 不自带特权助手。
+- **为什么精简视图放在同一个窗口内？** 保留单个窗口与应用状态意味着采样、历史、服务与偏好订阅无需额外的窗口生命周期即可继续工作。Wayland 下最终窗口尺寸由合成器控制，因此精简模式着重于把工作区替换为汇总面板，只把较小尺寸作为请求提出。
 - **为什么用独立窗口而不是再加一层弹窗？** 主窗口已经有弹窗、选择器与 Toast 叠加层；真正的 GPUI 对话框窗口（`WindowKind::Dialog`，与主窗口使用相同的 `app_id = me.whynbnb.tuxlens`）让设置与关于保持独立，用户可以实时看到背后主窗口换色、换语言，并由窗口句柄（`TuxLensApp::settings_window`、`SettingsWindow::about_window`）避免重复打开；再次点击按钮只会把已有窗口带到前台。设置窗口本身分为外观 / 语言 / 自定义规则三个标签页；关于仍是页脚打开的独立窗口而不是标签页。
 - **为什么用共享的 RulesController？** 自定义规则在设置窗口中编辑，却由主窗口求值（分组、分类成员、规则选择器）。一个小型 GPUI 实体为两个窗口提供唯一数据源与实时通知，而不必耦合两个窗口结构；设置窗口只额外保留一份进程列表快照用于编辑器预览。
 - **界面语言** — 简体中文与英文是一等界面语言；不支持的系统区域设置回退英文。内置内容实时切换，用户输入的名称保持原文。新增语言需要扩展 `i18n::Language`，并在 `tr`/`tf!` 中提供对应分支；当前的双语辅助形式让调用点保持简洁。

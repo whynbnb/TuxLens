@@ -99,6 +99,17 @@ impl ProcessCategory {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct ThreadInfo {
+    pub tid: u32,
+    pub name: String,
+    pub state: char,
+    /// 100% = one fully occupied logical core (can exceed 100%).
+    pub cpu_percent: f32,
+    pub nice: i32,
+    pub priority: i32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProcessInfo {
     pub pid: u32,
     pub ppid: u32,
@@ -132,6 +143,8 @@ pub struct ProcessInfo {
     pub pss_bytes: Option<u64>,
     pub swap_bytes: Option<u64>,
     pub open_fds: Option<u32>,
+    /// Per-thread breakdown, populated for the selected process only.
+    pub thread_list: Vec<ThreadInfo>,
 }
 
 impl ProcessInfo {
@@ -205,6 +218,25 @@ pub struct SensorReading {
     pub celsius: f32,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct CacheInfo {
+    /// Cache level (1, 2, 3, ...).
+    pub level: u32,
+    /// `Data`, `Instruction` or `Unified`.
+    pub kind: String,
+    pub size_kb: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FanReading {
+    /// hwmon chip name, e.g. `thinkpad` or `nct6775`.
+    pub chip: String,
+    /// Optional channel label, e.g. `fan1`.
+    pub label: String,
+    /// Fan speed in RPM.
+    pub rpm: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct CpuDetails {
     pub physical_cores: usize,
@@ -212,9 +244,19 @@ pub struct CpuDetails {
     pub architecture: String,
     pub virtualization: Option<String>,
     pub max_freq_mhz: Option<u64>,
+    /// Rated base frequency, in MHz (cpufreq `base_frequency`).
+    pub base_freq_mhz: Option<u64>,
     /// Current frequency per logical CPU, in MHz. Empty when unavailable.
     pub core_freqs_mhz: Vec<Option<u64>>,
     pub temperatures: Vec<SensorReading>,
+    pub fans: Vec<FanReading>,
+    pub caches: Vec<CacheInfo>,
+    /// Number of process directories currently visible in `/proc`.
+    pub total_processes: usize,
+    /// Total kernel scheduling entities (threads) from `/proc/loadavg`.
+    pub total_threads: usize,
+    /// Allocated file handles from `/proc/sys/fs/file-nr`.
+    pub open_handles: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -289,6 +331,8 @@ pub struct DiskInfo {
     pub link_speed: Option<String>,
     pub mount_points: Vec<String>,
     pub is_virtual: bool,
+    /// Share of the last sample interval the device spent doing I/O.
+    pub busy_percent: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -330,6 +374,10 @@ pub struct NetInterfaceInfo {
     pub rx_bps: f64,
     pub tx_bps: f64,
     pub addresses: Vec<String>,
+    /// Wi-Fi signal strength in dBm (from `/proc/net/wireless`).
+    pub wifi_signal_dbm: Option<f32>,
+    pub wifi_link_quality: Option<f32>,
+    pub wifi_noise_dbm: Option<f32>,
 }
 
 impl NetInterfaceInfo {
@@ -2408,6 +2456,7 @@ mod tests {
             pss_bytes: None,
             swap_bytes: None,
             open_fds: None,
+            thread_list: Vec::new(),
         }
     }
 

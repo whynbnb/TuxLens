@@ -12,8 +12,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 use crate::model::{
-    BatteryInfo, CpuDetails, DeviceSnapshot, DiskInfo, GpuInfo, MemoryDetails, NetInterfaceInfo,
-    NetKind, NpuInfo, SensorReading,
+    BatteryInfo, CacheInfo, CpuDetails, DeviceSnapshot, DiskInfo, FanReading, GpuInfo,
+    MemoryDetails, NetInterfaceInfo, NetKind, NpuInfo, SensorReading,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -23,12 +23,13 @@ struct CpuStatic {
     architecture: String,
     virtualization: Option<String>,
     max_freq_mhz: Option<u64>,
+    base_freq_mhz: Option<u64>,
 }
 
 pub struct DeviceSampler {
     cpu_static: CpuStatic,
     prev_net: HashMap<String, (u64, u64)>,
-    prev_disk: HashMap<String, (u64, u64)>,
+    prev_disk: HashMap<String, (u64, u64, u64)>,
     has_prev: bool,
 }
 
@@ -57,8 +58,14 @@ impl DeviceSampler {
             architecture: self.cpu_static.architecture.clone(),
             virtualization: self.cpu_static.virtualization.clone(),
             max_freq_mhz: self.cpu_static.max_freq_mhz,
+            base_freq_mhz: self.cpu_static.base_freq_mhz,
             core_freqs_mhz: read_core_freqs(cpu_count.max(1)),
             temperatures: read_temperatures(),
+            fans: read_fans(),
+            caches: read_caches(),
+            total_processes: count_processes(),
+            total_threads: read_total_threads(),
+            open_handles: read_open_handles(),
         };
 
         let memory = read_memory_details();
@@ -82,7 +89,7 @@ impl DeviceSampler {
     fn sample_disks(&mut self, dt: f64) -> Vec<DiskInfo> {
         let mounts = read_mounts();
         let mut disks = Vec::new();
-        let mut next_prev = HashMap::new();
+        let mut next_prev: HashMap<String, (u64, u64, u64)> = HashMap::new();
         let Ok(entries) = fs::read_dir("/sys/block") else {
             return disks;
         };
@@ -114,14 +121,19 @@ impl DeviceSampler {
                 .collect();
             let read_sectors = fields.get(2).copied().unwrap_or(0);
             let write_sectors = fields.get(6).copied().unwrap_or(0);
-            let (read_bps, write_bps) = match self.prev_disk.get(&name) {
-                Some(&(pr, pw)) if self.has_prev && dt > 0.0 => (
+            let io_ticks = fields.get(9).copied().unwrap_or(0);
+            let (read_bps, write_bps, busy_percent) = match self.prev_disk.get(&name) {
+                Some(&(pr, pw, pticks)) if self.has_prev && dt > 0.0 => (
                     read_sectors.saturating_sub(pr) as f64 * 512.0 / dt,
                     write_sectors.saturating_sub(pw) as f64 * 512.0 / dt,
+                    Some(
+                        ((io_ticks.saturating_sub(pticks) as f64 / (dt * 1000.0) * 100.0)
+                            .clamp(0.0, 100.0)) as f32,
+                    ),
                 ),
-                _ => (0.0, 0.0),
+                _ => (0.0, 0.0, None),
             };
-            next_prev.insert(name.clone(), (read_sectors, write_sectors));
+            next_prev.insert(name.clone(), (read_sectors, write_sectors, io_ticks));
 
             let mount_points = mounts
                 .iter()
@@ -157,6 +169,7 @@ impl DeviceSampler {
                 link_speed,
                 mount_points,
                 is_virtual,
+                busy_percent,
             });
         }
         self.prev_disk = next_prev;
@@ -171,6 +184,7 @@ impl DeviceSampler {
     fn sample_networks(&mut self, dt: f64) -> Vec<NetInterfaceInfo> {
         let counters = read_net_dev();
         let addresses = read_net_addresses();
+        let wireless = read_wireless();
         let mut networks = Vec::new();
         let mut next_prev = HashMap::new();
         let Ok(entries) = fs::read_dir("/sys/class/net") else {
@@ -200,6 +214,11 @@ impl DeviceSampler {
             };
             next_prev.insert(name.clone(), (rx_bytes, tx_bytes));
             let iface_addresses = addresses.get(&name).cloned().unwrap_or_default();
+            let (wifi_link_quality, wifi_signal_dbm, wifi_noise_dbm) = wireless
+                .get(&name)
+                .copied()
+                .map(|(q, l, n)| (Some(q), Some(l), n))
+                .unwrap_or((None, None, None));
             networks.push(NetInterfaceInfo {
                 name,
                 kind,
@@ -212,6 +231,9 @@ impl DeviceSampler {
                 rx_bps,
                 tx_bps,
                 addresses: iface_addresses,
+                wifi_signal_dbm,
+                wifi_link_quality,
+                wifi_noise_dbm,
             });
         }
         self.prev_net = next_prev;
@@ -253,12 +275,14 @@ fn read_cpu_static() -> CpuStatic {
         }
     });
     let max_freq_mhz = read_max_cpu_freq();
+    let base_freq_mhz = read_base_cpu_freq();
     CpuStatic {
         physical_cores,
         sockets,
         architecture: std::env::consts::ARCH.to_string(),
         virtualization,
         max_freq_mhz,
+        base_freq_mhz,
     }
 }
 
@@ -323,6 +347,24 @@ fn read_max_cpu_freq() -> Option<u64> {
     best
 }
 
+fn read_base_cpu_freq() -> Option<u64> {
+    let mut best: Option<u64> = None;
+    let entries = fs::read_dir("/sys/devices/system/cpu").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("cpu") || !name[3..].chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let base = entry.path().join("cpufreq");
+        let khz = read_u64(base.join("base_frequency"));
+        if let Some(khz) = khz {
+            let mhz = (khz + 500) / 1000;
+            best = Some(best.map_or(mhz, |current| current.max(mhz)));
+        }
+    }
+    best
+}
+
 fn read_core_freqs(cpu_count: usize) -> Vec<Option<u64>> {
     let mut freqs = Vec::with_capacity(cpu_count);
     for index in 0..cpu_count {
@@ -332,6 +374,130 @@ fn read_core_freqs(cpu_count: usize) -> Vec<Option<u64>> {
         freqs.push(khz.map(|v| (v + 500) / 1000));
     }
     freqs
+}
+
+fn read_fans() -> Vec<FanReading> {
+    let mut readings = Vec::new();
+    let Ok(entries) = fs::read_dir("/sys/class/hwmon") else {
+        return readings;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let chip = read_trimmed(dir.join("name")).unwrap_or_else(|| "hwmon".into());
+        let Ok(files) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let fname = file.file_name().to_string_lossy().into_owned();
+            if !fname.starts_with("fan") || !fname.ends_with("_input") {
+                continue;
+            }
+            let Some(raw) = read_u64(file.path()) else {
+                continue;
+            };
+            if raw > 100_000 {
+                continue;
+            }
+            let stem = fname.trim_end_matches("_input");
+            let label =
+                read_trimmed(dir.join(format!("{stem}_label"))).unwrap_or_else(|| stem.to_string());
+            readings.push(FanReading {
+                chip: chip.clone(),
+                label,
+                rpm: raw as u32,
+            });
+        }
+    }
+    readings.sort_by(|a, b| {
+        a.chip
+            .to_lowercase()
+            .cmp(&b.chip.to_lowercase())
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    readings
+}
+
+fn read_caches() -> Vec<CacheInfo> {
+    let base = Path::new("/sys/devices/system/cpu/cpu0/cache");
+    let Ok(entries) = fs::read_dir(base) else {
+        return Vec::new();
+    };
+    let mut merged: Vec<CacheInfo> = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !entry.file_name().to_string_lossy().starts_with("index") {
+            continue;
+        }
+        let Some(level) = read_u64(dir.join("level")).map(|v| v as u32) else {
+            continue;
+        };
+        let Some(size_kb) = read_trimmed(dir.join("size")).and_then(|s| parse_cache_size_kb(&s))
+        else {
+            continue;
+        };
+        let kind = read_trimmed(dir.join("type")).unwrap_or_else(|| "Unified".into());
+        if let Some(existing) = merged
+            .iter_mut()
+            .find(|cache| cache.level == level && cache.kind == kind)
+        {
+            existing.size_kb = existing.size_kb.max(size_kb);
+        } else {
+            merged.push(CacheInfo {
+                level,
+                kind,
+                size_kb,
+            });
+        }
+    }
+    merged.sort_by(|a, b| a.level.cmp(&b.level).then_with(|| a.kind.cmp(&b.kind)));
+    merged
+}
+
+fn parse_cache_size_kb(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let (digits, multiplier) = match text.chars().last()? {
+        'K' | 'k' => (&text[..text.len() - 1], 1u64),
+        'M' | 'm' => (&text[..text.len() - 1], 1024u64),
+        'G' | 'g' => (&text[..text.len() - 1], 1024u64 * 1024),
+        _ => (text, 1u64),
+    };
+    digits
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(|value| value.saturating_mul(multiplier))
+}
+
+fn count_processes() -> usize {
+    fs::read_dir("/proc")
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| {
+                    entry.file_name().to_str().is_some_and(|name| {
+                        !name.is_empty() && name.chars().all(|c| c.is_ascii_digit())
+                    })
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn read_total_threads() -> usize {
+    fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|content| parse_loadavg_threads(&content))
+        .unwrap_or(0)
+}
+
+fn parse_loadavg_threads(content: &str) -> Option<usize> {
+    let token = content.split_whitespace().nth(3)?;
+    token.split_once('/')?.1.parse().ok()
+}
+
+fn read_open_handles() -> Option<u64> {
+    let content = fs::read_to_string("/proc/sys/fs/file-nr").ok()?;
+    content.split_whitespace().next()?.parse().ok()
 }
 
 fn read_temperatures() -> Vec<SensorReading> {
@@ -697,6 +863,40 @@ fn classify_net(dir: &Path, name: &str, type_num: u64) -> NetKind {
     NetKind::Virtual
 }
 
+/// Parses `/proc/net/wireless` into `(link_quality, signal_dbm, noise_dbm)`.
+fn parse_wireless(content: &str) -> HashMap<String, (f32, f32, Option<f32>)> {
+    let mut map = HashMap::new();
+    for line in content.lines() {
+        if line.contains('|') || line.trim().is_empty() {
+            continue;
+        }
+        let Some((iface, data)) = line.split_once(':') else {
+            continue;
+        };
+        let name = iface.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = data.split_whitespace().collect();
+        if fields.len() < 4 {
+            continue;
+        }
+        let parse = |value: &str| value.trim_end_matches('.').parse::<f32>().ok();
+        let (Some(link), Some(level)) = (parse(fields[1]), parse(fields[2])) else {
+            continue;
+        };
+        let noise = parse(fields[3]).filter(|value| *value > -200.0);
+        map.insert(name.to_string(), (link, level, noise));
+    }
+    map
+}
+
+fn read_wireless() -> HashMap<String, (f32, f32, Option<f32>)> {
+    fs::read_to_string("/proc/net/wireless")
+        .map(|content| parse_wireless(&content))
+        .unwrap_or_default()
+}
+
 fn read_net_addresses() -> HashMap<String, Vec<String>> {
     let mut map: HashMap<String, Vec<String>> = HashMap::new();
     unsafe {
@@ -943,6 +1143,35 @@ SReclaimable: 25 kB\nSwapCached: 5 kB\nDirty: 7 kB\nWriteback: 2 kB\nAnonPages: 
         fs::write(&path, "0: 500Mhz\n1: 600Mhz\n").unwrap();
         assert_eq!(read_dpm_freq_mhz(&path), Some(600));
         fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn cache_size_parsing() {
+        assert_eq!(parse_cache_size_kb("32K"), Some(32));
+        assert_eq!(parse_cache_size_kb("1M"), Some(1024));
+        assert_eq!(parse_cache_size_kb("16M"), Some(16 * 1024));
+        assert_eq!(parse_cache_size_kb("64"), Some(64));
+        assert_eq!(parse_cache_size_kb("nope"), None);
+    }
+
+    #[test]
+    fn loadavg_threads_parsing() {
+        assert_eq!(
+            parse_loadavg_threads("0.12 0.34 0.56 4/1234 9999\n"),
+            Some(1234)
+        );
+        assert_eq!(parse_loadavg_threads("no numbers"), None);
+    }
+
+    #[test]
+    fn wireless_table_parsing() {
+        let sample = "Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE\n\
+ face | tus | link level noise |  nwid  crypt   frag  retry   misc | beacon | 22\n\
+ wlan0: 0000   70.  -42.  -256        0      0      0      0      0        0\n\
+  wlp2s0: 0000   55.  -60.  -95        0      0      0      0      0        0\n";
+        let map = parse_wireless(sample);
+        assert_eq!(map.get("wlan0"), Some(&(70.0, -42.0, None)));
+        assert_eq!(map.get("wlp2s0"), Some(&(55.0, -60.0, Some(-95.0))));
     }
 
     #[test]

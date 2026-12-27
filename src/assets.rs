@@ -73,4 +73,5 @@ icons!(
     "moon",
     "language",
     "palette",
+    "fan",
 );

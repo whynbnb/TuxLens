@@ -24,6 +24,10 @@ This is the complete user guide for TuxLens: what every screen does, how to buil
 | --- | --- | --- |
 | ![Storage page](storage.png) | ![Network page](network.png) | ![About dialog](about.png) |
 
+| Services page | Cooling & fans | Compact view |
+| --- | --- | --- |
+| ![Services page](services.png) | ![Cooling & fans](cooling.png) | ![Compact view](compact.png) |
+
 > Screenshots are captured from debug builds with demo data (`TUXLENS_DEMO=...`, see [Internals § Development & screenshots](internals.md#development--screenshots)). Release builds do not contain these hooks and never write demo data automatically.
 
 ## At a glance
@@ -32,10 +36,12 @@ This is the complete user guide for TuxLens: what every screen does, how to buil
 | --- | --- |
 | **System strip** | CPU (total, user/system split, per-core activity bars, trend), memory (used / cached / progress + trend-free legend), network throughput (RX/TX trend), load average and disk I/O |
 | **Process list** | Live rows sorted by CPU, memory, name, kind, threads, PID or user; CPU%, RSS, thread count, PID, user and kind badge; filter/search; pause and refresh |
-| **Process details** | Identity, cgroup, command line, executable, parent PID, start time, priority / nice, accumulated CPU time, controlling terminal, open FD count, RSS / PSS / private / shared / virtual / swap breakdown, CPU and memory trend |
+| **Process details** | Identity, cgroup, command line, executable, parent PID, start time, priority / nice, accumulated CPU time, controlling terminal, open FD count, RSS / PSS / private / shared / virtual / swap breakdown, per-thread CPU breakdown, CPU and memory trend |
 | **Process control** | End (SIGTERM), halt (SIGSTOP), continue (SIGCONT) and kill (SIGKILL) with confirmation; nice presets and per-CPU affinity editing for the current user's processes |
 | **Apps view** | Running desktop apps aggregated from `.desktop` entries, Flatpak IDs and systemd app scopes, with per-app CPU, memory, disk I/O, detail panel and app-wide process control |
-| **Hardware pages** | Processor (cores, frequency, temperature, per-core grid), memory (breakdown, swap), GPU (utilization, VRAM, temperature, power, frequency), NPU, storage devices and network interfaces with live graphs, plus battery health when present |
+| **Hardware pages** | Processor (cores, base / max / current frequency, cache levels, system process / thread / handle counters, temperature, per-core grid), memory (breakdown, swap), GPU (utilization, VRAM, temperature, power, frequency), NPU, storage (read / write rates and I/O utilization), network (throughput, link speed, addresses and Wi-Fi signal), battery health and a dedicated **散热与风扇 (Cooling & Fans)** page for hwmon fans and temperatures |
+| **Services** | systemd (system and user scopes) or OpenRC service list with description, scope, state and enablement; start / stop / restart / enable / disable only after explicit confirmation, with background refresh and scope / text filters |
+| **Compact view** | Header box button (or `Esc` while compact) hides the sidebar, process list, details and page views, leaving a minimal top bar and the four metric cards in a 2×2 grid for at-a-glance monitoring |
 | **Custom groups** | Nested `AND / OR / NOT` condition tree, 19 Linux-native rule kinds, rule-library references, group references, static members, include-descendants, live preview |
 | **Rule library** | 17 read-only built-in rules plus user-defined named rules, managed in **Settings → Custom Rules**; referenced rules update every group at once |
 | **Built-in categories** | System Core, Desktop Apps, User Services, Other Processes — evaluated by the same group engine |
@@ -96,10 +102,11 @@ The detail panel sits on the right and can be closed with its **×** button or t
 When no process is selected, it shows a short hint and a tip about group references. With a selection it shows:
 
 - **Identity** — tinted icon, name, kind badge, PID, executable path.
-- **Process control** — buttons for End (SIGTERM), Halt (SIGSTOP), Continue (SIGCONT) and Kill (SIGKILL), each opening a confirmation dialog, plus an **Options** button for niceness and CPU affinity (see [§ 12](#12-process-control--options)).
+- **Process control** — buttons for End (SIGTERM), Halt (SIGSTOP), Continue (SIGCONT) and Kill (SIGKILL), each opening a confirmation dialog, plus an **Options** button for niceness and CPU affinity (see [§ 14](#14-process-control--options)).
 - **Quick stats** — CPU%, RSS with virtual memory, nice and state, disk read+write rate.
 - **Recent trend** — CPU% and memory (MB) history collected while the process stays selected (up to 40 samples).
 - **Identity & ownership** — parent PID, user and UID, state, start time, priority / nice, accumulated user / system CPU time, controlling terminal, open file descriptor count.
+- **Threads** — per-thread detail for the selected process only: name, TID, state letter and CPU share, sorted by CPU with the first 24 shown and a hidden-count note. Sampled from `/proc/PID/task/*/stat` while the process is selected.
 - **Memory breakdown** — segmented private/shared bar plus RSS, PSS, private, shared, virtual and swap figures. PSS, swap and FD count are sampled for the selected process via `smaps_rollup` and `/proc/PID/fd`; they may be unavailable for processes owned by other users.
 - **Command line & cgroup** — full command line and cgroup path in monospace blocks.
 - **Add to custom group** — every custom group with one of:
@@ -277,11 +284,13 @@ Empty values on value-requiring rules are treated as vacuous and ignored inside 
 | Sidebar built-in categories | Filter to that built-in category |
 | Sidebar custom group row | Select the group and filter the list; hover for edit/delete |
 | Sidebar **＋ 新建分组 (New Group)** | Open the group editor for a new dynamic group |
+| Sidebar **系统服务 (Services)** | Open the systemd / OpenRC service page (badge = running services, or `—` before the first load) |
 | Settings → **自定义规则 (Custom Rules)** tab | View built-in rules and create, edit or delete custom rules |
 | Header search box | Type plain text or query conditions; **×** clears it |
 | Header **列表 / 分组 (List / Groups)** | Switch between the process table and the group overview |
 | Header pause button | Freeze / resume live UI updates |
 | Header refresh button | Request an immediate sample |
+| Header box button | Toggle **精简视图 (compact view)**; `Esc` also leaves compact view |
 | Header settings button (sliders) | Open the standalone settings dialog, or bring it to the front if already open |
 | Settings footer version chip | Open the standalone About dialog, or bring it to the front if already open |
 | Table header | Click to sort, click again to reverse |
@@ -290,7 +299,7 @@ Empty values on value-requiring rules are treated as vacuous and ignored inside 
 | Group editor | **取消 / 创建分组 / 保存修改**; click the icon button to pick an icon; top-right type switch toggles dynamic/static |
 | Settings → Custom Rules tab | **＋ 新建规则**; pencil/trash on user rules; the rule editor supports `Enter` to save and `Esc` to cancel |
 | Option picker | Click an option, type in the filter box, or press `Esc` / the **×** button |
-| Keyboard | `Ctrl+F` focus search; `Ctrl+N` new group; `Ctrl+,` open settings; `Esc` close picker / modal, or clear search; `Enter` saves from group name and rule editor inputs; inputs support standard `Ctrl+A/C/V/X`, arrow keys, Home/End and Backspace/Delete |
+| Keyboard | `Ctrl+F` focus search; `Ctrl+N` new group; `Ctrl+,` open settings; `Esc` close picker / modal, exit compact view, or clear search; `Enter` saves from group name and rule editor inputs; inputs support standard `Ctrl+A/C/V/X`, arrow keys, Home/End and Backspace/Delete |
 
 When an option picker is open, the editor behind it is kept in memory but temporarily hidden; choosing an option or closing the picker returns to the editor with the previous state intact.
 
@@ -345,17 +354,37 @@ The sidebar **硬件 (Hardware)** section and the **系统 (System)** header tab
 
 | Page | What it shows |
 | --- | --- |
-| **处理器 (Processor)** | Usage percentage, user / system split and history graph; model, logical / physical cores and sockets, architecture, virtualization (hypervisor flag / `/sys/hypervisor/type`), max and current average frequency, hottest hwmon sensor, uptime and load; a per-core grid with usage bars and current frequency; all hwmon temperature sensors with warning colors |
+| **处理器 (Processor)** | Usage percentage, user / system split and history graph; model, logical / physical cores and sockets, architecture, virtualization (hypervisor flag / `/sys/hypervisor/type`), base frequency, max and current average frequency, cache levels (L1d / L1i / L2 / L3), system process / thread counters, allocated open file handles, hottest hwmon sensor, uptime and load; a per-core grid with usage bars and current frequency; all hwmon temperature sensors with warning colors |
 | **内存 (Memory)** | Usage percentage, trend, segmented used / cache / free bar, legend; tiles for total, used, available, free, cached, buffers, shared (`Shmem`), kernel slab / reclaimable, swap total / used, anonymous pages and dirty / writeback; swap meter; detailed breakdown rows |
 | **显卡 (GPU)** | One card per DRM card under `/sys/class/drm/cardN`: vendor / PCI IDs, driver, PCI slot; utilization and history graph (first GPU), VRAM used / total and percentage, GTT memory, temperature, power and cap, core and memory frequency, encoder / decoder fields when exposed, per-GPU details |
 | **NPU** | One card per `/sys/class/accel/accelN`: name, driver, PCI slot and device ID, runtime power state and cumulative suspended time. When the driver does not expose utilization / memory / temperature through sysfs, the page says so instead of inventing values |
-| **存储设备 (Storage)** | Aggregate read / write rates with a two-line history graph; one card per block device (`/sys/block`, loop / ram excluded) with model, `/dev` name, capacity, NVMe SSD / SSD / HDD / virtual badge, removable / read-only badges, current read / write rates, cumulative read / written bytes, PCIe link speed when readable and mount points from `/proc/mounts` |
-| **网络 (Network)** | Aggregate receive / transmit rates and history graph; one card per non-loopback interface with kind (Ethernet, Wi-Fi, bridge, VPN, virtual), up / down state, current and total RX / TX, link speed, MTU, MAC address and IPv4 / IPv6 addresses (from `getifaddrs`) |
+| **存储设备 (Storage)** | Aggregate read / write rates with a two-line history graph; one card per block device (`/sys/block`, loop / ram excluded) with model, `/dev` name, capacity, NVMe SSD / SSD / HDD / virtual badge, removable / read-only badges, current read / write rates, per-device I/O utilization (`io_ticks` share of the sample interval), cumulative read / written bytes, PCIe link speed when readable and mount points from `/proc/mounts` |
+| **网络 (Network)** | Aggregate receive / transmit rates and history graph; one card per non-loopback interface with kind (Ethernet, Wi-Fi, bridge, VPN, virtual), up / down state, current and total RX / TX, link speed, MTU, MAC address and IPv4 / IPv6 addresses (from `getifaddrs`); Wi-Fi cards also show signal strength (dBm), link quality and noise when `/proc/net/wireless` exposes them |
 | **电池 (Battery)** | Empty state on desktops; on laptops: status (charging / discharging / full / not charging), capacity and meter, power draw, estimated remaining time, health vs design capacity, charge cycles, technology, temperature, energy now / full / design, voltage, current, manufacturer and model |
+| **散热与风扇 (Cooling & Fans)** | Fan speed sensors from `/sys/class/hwmon/hwmon*/fan*_input` with chip / channel labels, RPM values and relative bars, plus every hwmon temperature sensor with warning colors; an explanatory empty state appears when no fan sensor is exposed |
 
 All hardware pages read plain `/sys` and `/proc` files; no commands such as `nvidia-smi`, `lspci` or `upower` are executed. Values that a driver does not expose are shown as `—` or with an explanatory empty state.
 
-## 12. Process control & options
+## 12. System services (systemd / OpenRC)
+
+The sidebar **系统服务 (Services)** entry opens a service manager page. It detects systemd via `/run/systemd/system` (falling back to OpenRC when `/run/openrc` or `/etc/init.d` is present).
+
+- **Listing.** On systemd the page reads system-scope and user-scope services (`systemctl list-units --type=service --all` and `systemctl list-unit-files --type=service`, plus `--user` variants). `not-found` dependency placeholders are hidden. On OpenRC it parses `rc-status --all` and derives enablement from `/etc/runlevels`. Commands run in a background worker only when the page is first opened, when **刷新 (Refresh)** is clicked, or after a control action; the result is cached in memory between refreshes.
+- **Rows.** Each service shows its unit / script name, description (when available), scope badge (System / User), running state (Running, Active, Failed, Changing, Inactive), enablement state (Enabled, Disabled, Static, Masked, …) and only the actions that apply: **启动 (Start)** when inactive, **停止 (Stop)** / **重启 (Restart)** when active, **启用 (Enable)** when disabled, **禁用 (Disable)** when enabled. Masked units offer no actions.
+- **Filtering.** Scope chips **全部 / 系统 / 用户 (All / System / User)** filter the list (User is disabled on OpenRC); the header search box filters by service name and description. The sidebar badge shows the number of running services.
+- **Explicit confirmation.** Every action opens a confirmation dialog first. For a system service the dialog warns that administrator authorization may be requested through polkit; for a user service it notes that only the current session is affected. After confirmation the action runs asynchronously, its success or failure is reported as a toast, and the list is refreshed. TuxLens does not ship a privileged helper; systemd / polkit handle authentication when an agent is available.
+- **OpenRC.** Start / stop / restart run `rc-service`, and enable / disable update the `default` runlevel through `rc-update`. OpenRC services have no description column from `rc-status`, and only the system scope is listed.
+
+## 13. Compact summary view
+
+The box button in the header toggles **精简视图 (compact view)**. The compact window hides the sidebar, search box, view tabs, process list, detail panel and page content, leaving:
+
+- a minimal top bar with the host name, process count, CPU percentage, used memory and buttons for refresh, settings and leaving compact view;
+- the four metric cards (CPU, memory, network throughput, load & disk) arranged in a 2×2 grid.
+
+Sampling continues while compact; **Settings** opens its normal standalone dialog and theme / language changes apply live. TuxLens requests a smaller window (780 × 450) when entering compact view and restores the previous size when leaving it; on Wayland the compositor may keep the current window size, in which case the compact dashboard stays centered. Press `Esc` (when no modal or picker is open) or the expand button to leave.
+
+## 14. Process control & options
 
 > Process actions only run after an explicit click and confirmation. Sampling itself stays read-only. TuxLens sends signals directly through libc and does not escalate privileges, so actions work for processes owned by the same user; root-owned processes show a permission-denied toast or inline error.
 
@@ -365,7 +394,7 @@ All hardware pages read plain `/sys` and `/proc` files; no commands such as `nvi
   - **CPU affinity**: one toggle chip per logical CPU plus **全部 (Toggle all)**; the current mask is read with `sched_getaffinity` and applied with `sched_setaffinity`. At least one CPU must remain selected; unreadable affinity shows an explanation instead of toggles.
   - Applying sends only changed fields. Errors (for example lowering niceness without privileges) stay visible inside the dialog, while successfully applied fields are kept.
 
-## 13. Persistence
+## 15. Persistence
 
 - State file: `$XDG_CONFIG_HOME/tuxlens/groups.json`, falling back to `~/.config/tuxlens/groups.json`.
 - Preferences file: `$XDG_CONFIG_HOME/tuxlens/settings.json` (theme and language preferences, separate from user groups/rules). Missing fields default to `system`.
@@ -375,14 +404,16 @@ All hardware pages read plain `/sys` and `/proc` files; no commands such as `nvi
 - A corrupt `groups.json` is left untouched and reported in the log; TuxLens starts with empty groups and rules in memory. A corrupt `settings.json` falls back to default preferences (System theme, System language).
 - The JSON schema, evaluation semantics and manual-editing examples are in [Internals](internals.md#data-model--json-schema).
 
-## 14. Known limitations
+## 16. Known limitations
 
 - Process control is explicit and same-user only: ending, killing, halting, continuing, changing niceness or CPU affinity of another user's process fails with a permission message. There is no polkit / root helper; use the privileged steps separate from TuxLens if needed.
 - Processes owned by other users may not expose `exe`, `io`, `smaps_rollup` or `fd`; the UI shows an empty path, “正在采样…” for PSS or “无权限读取” for FDs. CPU and RSS remain available.
 - CPU percentages use one core = 100% (unlike default `top`, which normalizes across all cores); memory uses RSS in the list and adds PSS in the detail panel.
 - Network and disk rates are deltas between samples: the first sample is zero, then updates once per second.
 - Classification is a cgroup/terminal heuristic, not a security boundary. Use custom rules when you need exact definitions.
-- Hardware coverage follows what Linux exposes in `/sys` and `/proc`: GPU / NPU utilization, VRAM and sensors depend on the driver; NVIDIA model names come from `/proc/driver/nvidia/gpus`; NPU pages may show only device and power state; memory hardware details that require root (such as SMBIOS slots) are not read.
+- Hardware coverage follows what Linux exposes in `/sys` and `/proc`: GPU / NPU utilization, VRAM and sensors depend on the driver; NVIDIA model names come from `/proc/driver/nvidia/gpus`; NPU pages may show only device and power state; base CPU frequency and cache sizes appear only when cpufreq / sysfs provide them; fan readings require hwmon fan inputs; Wi-Fi frequency / bitrate are not read (signal, link quality and noise come from `/proc/net/wireless`); memory hardware details that require root (such as SMBIOS slots) are not read.
+- System service control relies on the `systemctl`, `rc-service` and `rc-update` commands that ship with the distribution. System-scope changes usually require polkit authorization; without a running authentication agent, the command's error is shown in a toast. OpenRC support lists system services only (`rc-status`) and uses the `default` runlevel for enable / disable; user-scope services are systemd-only.
+- Compact view requests a 780 × 450 window, but on Wayland the compositor decides the final window size; the compact dashboard still renders correctly when the window stays larger. On X11 the window size change is applied directly.
 - App detection is heuristic: Flatpak, systemd app scopes and `.desktop` entries cover common desktop applications; unusual launchers may appear as a synthetic executable row or under another app.
 - The UI supports Simplified Chinese and English only; other system locales fall back to English. Built-in content is translated, but user-entered names (groups, rules, members) are shown as typed.
 - Desktop theme/locale detection is heuristic; explicit Dark/Light or 简体中文/English choices always take precedence over System detection.

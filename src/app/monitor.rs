@@ -20,6 +20,7 @@ pub(super) fn device_color(page: DevicePage) -> Hsla {
         DevicePage::Storage => theme::sky(),
         DevicePage::Network => theme::net_rx(),
         DevicePage::Battery => theme::lime(),
+        DevicePage::Cooling => theme::amber(),
     }
 }
 
@@ -259,6 +260,47 @@ fn format_opt_watts(value: Option<f32>) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
+fn format_cache_kb(kb: u64) -> String {
+    if kb >= 1024 * 1024 {
+        format!("{:.1} GB", kb as f64 / 1_048_576.0)
+    } else if kb >= 1024 {
+        let mb = kb as f64 / 1024.0;
+        if (mb - mb.round()).abs() < 0.05 {
+            format!("{:.0} MB", mb)
+        } else {
+            format!("{:.1} MB", mb)
+        }
+    } else {
+        format!("{kb} KB")
+    }
+}
+
+fn cache_label(cache: &CacheInfo) -> String {
+    let suffix = match cache.kind.as_str() {
+        "Data" => "d",
+        "Instruction" => "i",
+        _ => "",
+    };
+    format!("L{}{}", cache.level, suffix)
+}
+
+fn service_enabled_label(state: &str) -> String {
+    match state {
+        "enabled" => i18n::tr("已启用", "Enabled").into(),
+        "disabled" => i18n::tr("已禁用", "Disabled").into(),
+        "static" => i18n::tr("静态", "Static").into(),
+        "masked" => i18n::tr("已屏蔽", "Masked").into(),
+        "indirect" => i18n::tr("间接", "Indirect").into(),
+        "generated" => i18n::tr("自动生成", "Generated").into(),
+        "transient" => i18n::tr("临时", "Transient").into(),
+        "bad" => i18n::tr("损坏", "Bad").into(),
+        "enabled-runtime" => i18n::tr("运行时启用", "Enabled (runtime)").into(),
+        "disabled-runtime" => i18n::tr("运行时禁用", "Disabled (runtime)").into(),
+        "-" | "—" | "" => "—".into(),
+        other => other.to_string(),
+    }
+}
+
 fn format_opt_mhz(value: Option<u64>) -> String {
     value
         .map(|v| {
@@ -296,6 +338,25 @@ impl TuxLensApp {
                 .batteries
                 .first()
                 .and_then(|battery| battery.capacity.map(|c| format!("{c:.0}%"))),
+            DevicePage::Cooling => snap
+                .devices
+                .cpu
+                .fans
+                .iter()
+                .map(|fan| fan.rpm)
+                .max()
+                .map(|rpm| format!("{rpm} RPM"))
+                .or_else(|| {
+                    snap.devices
+                        .cpu
+                        .temperatures
+                        .iter()
+                        .map(|sensor| sensor.celsius)
+                        .fold(None::<f32>, |acc, value| {
+                            Some(acc.map_or(value, |cur| cur.max(value)))
+                        })
+                        .map(|temp| format!("{temp:.0}°C"))
+                }),
         }
     }
 
@@ -362,6 +423,12 @@ impl TuxLensApp {
                 Some(battery) => battery.name.clone(),
                 None => i18n::tr("未检测到电池", "No battery detected").into(),
             },
+            DevicePage::Cooling => tf!(
+                "{} 个风扇 · {} 个温度传感器",
+                "{} fans · {} temperature sensors",
+                snap.devices.cpu.fans.len(),
+                snap.devices.cpu.temperatures.len()
+            ),
         }
     }
 
@@ -1217,6 +1284,7 @@ impl TuxLensApp {
             DevicePage::Storage => self.render_device_storage(),
             DevicePage::Network => self.render_device_network(),
             DevicePage::Battery => self.render_device_battery(cx),
+            DevicePage::Cooling => self.render_device_cooling(),
         };
         div()
             .id("device-scroll")
@@ -1263,6 +1331,18 @@ impl TuxLensApp {
                 Some(values.iter().sum::<u64>() / values.len() as u64)
             }
         };
+        let cache_summary = details
+            .caches
+            .iter()
+            .map(|cache| format!("{} {}", cache_label(cache), format_cache_kb(cache.size_kb)))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let largest_cache = details
+            .caches
+            .iter()
+            .max_by_key(|cache| cache.size_kb)
+            .map(|cache| format!("{} {}", cache_label(cache), format_cache_kb(cache.size_kb)))
+            .unwrap_or_else(|| "—".into());
         let virtualization = match details.virtualization.as_deref() {
             Some("guest") => {
                 i18n::tr("虚拟机（Hypervisor）", "Virtual machine (hypervisor)").to_string()
@@ -1398,6 +1478,41 @@ impl TuxLensApp {
                 format_duration(snap.uptime_secs),
                 i18n::tr("自系统启动", "since boot").into(),
                 theme::lime(),
+            ))
+            .child(stat_tile(
+                i18n::tr("基础频率", "Base frequency").into(),
+                format_opt_mhz(details.base_freq_mhz),
+                i18n::tr("来自 cpufreq base_frequency", "from cpufreq base_frequency").into(),
+                theme::amber(),
+            ))
+            .child(stat_tile(
+                i18n::tr("进程 / 线程", "Processes / threads").into(),
+                format!("{} / {}", details.total_processes, details.total_threads),
+                i18n::tr("可见进程 / 调度线程", "visible processes / threads").into(),
+                theme::blue(),
+            ))
+            .child(stat_tile(
+                i18n::tr("文件句柄", "Open file handles").into(),
+                details
+                    .open_handles
+                    .map(|handles| handles.to_string())
+                    .unwrap_or_else(|| "—".into()),
+                "/proc/sys/fs/file-nr".into(),
+                theme::violet(),
+            ))
+            .child(stat_tile(
+                i18n::tr("缓存", "Cache").into(),
+                largest_cache,
+                if cache_summary.is_empty() {
+                    i18n::tr(
+                        "未从 sysfs 读取到缓存信息",
+                        "No cache information from sysfs",
+                    )
+                    .into()
+                } else {
+                    cache_summary.clone()
+                },
+                theme::violet(),
             ));
 
         let mut core_grid = div().grid().grid_cols(4).gap(px(8.)).w_full();
@@ -1547,6 +1662,189 @@ impl TuxLensApp {
             .child(hero)
             .child(stats)
             .child(cores_card)
+            .child(temp_card)
+    }
+
+    fn render_device_cooling(&self) -> gpui::Div {
+        let details = &self.snapshot.devices.cpu;
+        let color = theme::amber();
+        let max_rpm = details.fans.iter().map(|fan| fan.rpm).max();
+        let max_temp = details
+            .temperatures
+            .iter()
+            .map(|sensor| sensor.celsius)
+            .fold(None::<f32>, |acc, value| {
+                Some(acc.map_or(value, |cur| cur.max(value)))
+            });
+        let stats = div()
+            .grid()
+            .grid_cols(4)
+            .gap(px(10.))
+            .w_full()
+            .child(stat_tile(
+                i18n::tr("风扇", "Fans").into(),
+                details.fans.len().to_string(),
+                i18n::tr("来自 /sys/class/hwmon", "from /sys/class/hwmon").into(),
+                color,
+            ))
+            .child(stat_tile(
+                i18n::tr("最高转速", "Fastest fan").into(),
+                max_rpm
+                    .map(|rpm| format!("{rpm} RPM"))
+                    .unwrap_or_else(|| "—".into()),
+                i18n::tr("当前读数", "current reading").into(),
+                theme::accent(),
+            ))
+            .child(stat_tile(
+                i18n::tr("最高温度", "Hottest sensor").into(),
+                max_temp
+                    .map(|temp| format!("{temp:.1} °C"))
+                    .unwrap_or_else(|| "—".into()),
+                i18n::tr("所有 hwmon 传感器", "all hwmon sensors").into(),
+                if max_temp.unwrap_or(0.0) >= 85.0 {
+                    theme::rose()
+                } else {
+                    color
+                },
+            ))
+            .child(stat_tile(
+                i18n::tr("温度传感器", "Temperature sensors").into(),
+                details.temperatures.len().to_string(),
+                i18n::tr(
+                    "温度与风扇独立读取",
+                    "temperatures and fans read separately",
+                )
+                .into(),
+                theme::sky(),
+            ));
+
+        let mut fans_card = panel_card().child(card_heading(
+            "fan",
+            color,
+            i18n::tr("风扇转速", "Fan Speed").into(),
+            Some(tf!("{} 个风扇", "{} fans", details.fans.len())),
+        ));
+        if details.fans.is_empty() {
+            fans_card = fans_card.child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(17.))
+                    .text_color(theme::text_muted())
+                    .child(i18n::tr(
+                        "未在 /sys/class/hwmon 找到风扇转速传感器。许多台式机主板需要在 BIOS 或对应驱动中启用风扇监控后才会暴露读数。",
+                        "No fan speed sensors were found under /sys/class/hwmon. Many desktop boards only expose fan readings after fan monitoring is enabled in the firmware or driver.",
+                    )),
+            );
+        } else {
+            let mut grid = div().grid().grid_cols(2).gap(px(8.)).w_full();
+            for fan in &details.fans {
+                let ratio = match max_rpm {
+                    Some(max) if max > 0 => fan.rpm as f32 / max as f32,
+                    _ => 0.0,
+                };
+                let label = if fan.label.is_empty() {
+                    fan.chip.clone()
+                } else {
+                    format!("{} · {}", fan.chip, fan.label)
+                };
+                grid = grid.child(
+                    compact_card()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(theme::text_dim())
+                                        .truncate()
+                                        .child(label),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(theme::FONT_MONO)
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(color)
+                                        .child(format!("{} RPM", fan.rpm)),
+                                ),
+                        )
+                        .child(ratio_bar(ratio, color, 5.)),
+                );
+            }
+            fans_card = fans_card.child(grid);
+        }
+
+        let mut temp_card = panel_card().child(card_heading(
+            "fan",
+            theme::rose(),
+            i18n::tr("温度传感器", "Temperature Sensors").into(),
+            None,
+        ));
+        if details.temperatures.is_empty() {
+            temp_card = temp_card.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme::text_muted())
+                    .child(i18n::tr(
+                        "未在 /sys/class/hwmon 找到温度传感器",
+                        "No temperature sensors found under /sys/class/hwmon",
+                    )),
+            );
+        } else {
+            let mut wrap = div().flex().flex_wrap().gap(px(8.));
+            for sensor in &details.temperatures {
+                let tint = if sensor.celsius >= 85.0 {
+                    theme::rose()
+                } else if sensor.celsius >= 70.0 {
+                    theme::amber()
+                } else {
+                    theme::accent()
+                };
+                let label = if sensor.label.is_empty() {
+                    sensor.chip.clone()
+                } else {
+                    format!("{} · {}", sensor.chip, sensor.label)
+                };
+                wrap = wrap.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .h(px(32.))
+                        .px(px(10.))
+                        .rounded(px(9.))
+                        .bg(tint.opacity(0.08))
+                        .border_1()
+                        .border_color(tint.opacity(0.2))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme::text_dim())
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .font_family(theme::FONT_MONO)
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tint)
+                                .child(format!("{:.1} °C", sensor.celsius)),
+                        ),
+                );
+            }
+            temp_card = temp_card.child(wrap);
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .w_full()
+            .child(stats)
+            .child(fans_card)
             .child(temp_card)
     }
 
@@ -2393,16 +2691,27 @@ impl TuxLensApp {
                             theme::violet(),
                         ))
                         .child(stat_tile(
-                            i18n::tr("累计读 / 写", "Total R / W").into(),
-                            format!(
-                                "{} / {}",
-                                format_bytes_short(disk.read_total_bytes),
-                                format_bytes_short(disk.write_total_bytes)
-                            ),
-                            String::new(),
-                            theme::text_dim(),
+                            i18n::tr("I/O 利用率", "I/O utilization").into(),
+                            disk.busy_percent
+                                .map(|busy| format!("{busy:.1}%"))
+                                .unwrap_or_else(|| "—".into()),
+                            i18n::tr("当前采样周期", "current sample window").into(),
+                            match disk.busy_percent.unwrap_or(0.0) {
+                                value if value >= 80.0 => theme::rose(),
+                                value if value >= 50.0 => theme::amber(),
+                                _ => color,
+                            },
                         )),
-                );
+                )
+                .child(kv_row(
+                    i18n::tr("累计读 / 写", "Total R / W"),
+                    format!(
+                        "{} / {}",
+                        format_bytes_short(disk.read_total_bytes),
+                        format_bytes_short(disk.write_total_bytes)
+                    ),
+                    true,
+                ));
             if let Some(link) = &disk.link_speed {
                 card = card.child(kv_row(
                     i18n::tr("链路速率", "Link speed"),
@@ -2617,6 +2926,39 @@ impl TuxLensApp {
                 },
                 true,
             ));
+            if iface.kind == NetKind::Wifi
+                && (iface.wifi_signal_dbm.is_some()
+                    || iface.wifi_link_quality.is_some()
+                    || iface.wifi_noise_dbm.is_some())
+            {
+                let mut parts = Vec::new();
+                if let Some(signal) = iface.wifi_signal_dbm {
+                    parts.push(if i18n::is_zh() {
+                        format!("信号 {signal:.0} dBm")
+                    } else {
+                        format!("signal {signal:.0} dBm")
+                    });
+                }
+                if let Some(quality) = iface.wifi_link_quality {
+                    parts.push(if i18n::is_zh() {
+                        format!("链路质量 {quality:.0}")
+                    } else {
+                        format!("quality {quality:.0}")
+                    });
+                }
+                if let Some(noise) = iface.wifi_noise_dbm {
+                    parts.push(if i18n::is_zh() {
+                        format!("噪声 {noise:.0} dBm")
+                    } else {
+                        format!("noise {noise:.0} dBm")
+                    });
+                }
+                card = card.child(kv_row(
+                    i18n::tr("无线信号", "Wireless signal"),
+                    parts.join(" · "),
+                    true,
+                ));
+            }
             grid = grid.child(card);
         }
         content.child(grid)
@@ -2865,6 +3207,398 @@ impl TuxLensApp {
             content = content.child(card);
         }
         content
+    }
+
+    // -----------------------------------------------------------------------
+    // Services page
+    // -----------------------------------------------------------------------
+
+    fn service_action_button(
+        &self,
+        cx: &mut Context<Self>,
+        service: &ServiceInfo,
+        action: ServiceAction,
+    ) -> Stateful<gpui::Div> {
+        let color = match action {
+            ServiceAction::Start => theme::lime(),
+            ServiceAction::Stop => theme::warning(),
+            ServiceAction::Restart => theme::accent(),
+            ServiceAction::Enable => theme::accent(),
+            ServiceAction::Disable => theme::text_dim(),
+        };
+        let service_click = service.clone();
+        div()
+            .id(eid(
+                "service-action",
+                format!("{:?}-{}-{:?}", service.scope, service.name, action),
+            ))
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .h(px(25.))
+            .px(px(8.))
+            .rounded(px(7.))
+            .bg(color.opacity(0.10))
+            .border_1()
+            .border_color(color.opacity(0.25))
+            .cursor_pointer()
+            .text_size(px(10.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(color)
+            .hover(|style| {
+                style
+                    .bg(color.opacity(0.18))
+                    .border_color(color.opacity(0.45))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_confirm_service(service_click.clone(), action, cx);
+            }))
+            .child(icon(action.icon(), 11., color))
+            .child(action.label())
+    }
+
+    fn render_service_row(&self, service: &ServiceInfo, cx: &mut Context<Self>) -> gpui::Div {
+        let (state_color, state_label) = if service.is_failed() {
+            (theme::rose(), i18n::tr("失败", "Failed"))
+        } else if service.is_running() {
+            (theme::lime(), i18n::tr("运行中", "Running"))
+        } else if service.is_active() {
+            (theme::accent(), i18n::tr("已激活", "Active"))
+        } else if service.active == "activating" || service.sub == "starting" {
+            (theme::amber(), i18n::tr("切换中", "Changing"))
+        } else {
+            (theme::text_faint(), i18n::tr("未运行", "Inactive"))
+        };
+        let badge = |text: String, tint: Hsla| -> gpui::Div {
+            div()
+                .h(px(21.))
+                .px(px(7.))
+                .flex()
+                .items_center()
+                .rounded(px(6.))
+                .bg(tint.opacity(0.12))
+                .text_size(px(10.))
+                .text_color(tint)
+                .child(text)
+        };
+        let enabled_color = if service.is_enabled() {
+            theme::accent()
+        } else {
+            theme::text_muted()
+        };
+        let mut buttons = div().flex().items_center().gap(px(5.)).flex_wrap();
+        if !service.is_active() && service.load != "masked" {
+            buttons = buttons.child(self.service_action_button(cx, service, ServiceAction::Start));
+        }
+        if service.is_active() {
+            buttons = buttons.child(self.service_action_button(cx, service, ServiceAction::Stop));
+            buttons =
+                buttons.child(self.service_action_button(cx, service, ServiceAction::Restart));
+        }
+        if service.can_enable() {
+            buttons = buttons.child(self.service_action_button(cx, service, ServiceAction::Enable));
+        }
+        if service.can_disable() {
+            buttons =
+                buttons.child(self.service_action_button(cx, service, ServiceAction::Disable));
+        }
+
+        compact_card().child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(icon_tile("server", state_color, 30., 15.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .flex_wrap()
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text())
+                                        .child(service.name.clone()),
+                                )
+                                .child(badge(
+                                    service.scope.label().to_string(),
+                                    theme::text_muted(),
+                                ))
+                                .child(badge(state_label.to_string(), state_color))
+                                .child(badge(
+                                    service_enabled_label(&service.enabled),
+                                    enabled_color,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme::text_muted())
+                                .truncate()
+                                .child(if service.description.is_empty() {
+                                    "—".to_string()
+                                } else {
+                                    service.description.clone()
+                                }),
+                        ),
+                )
+                .child(buttons),
+        )
+    }
+
+    pub(super) fn render_services(&self, cx: &mut Context<Self>) -> AnyElement {
+        let color = theme::violet();
+        let manager = crate::services::detect_manager();
+        let user_scope_available = manager
+            .map(|manager| manager == ServiceManager::Systemd)
+            .unwrap_or(true);
+        let term = self.search.trim().to_lowercase();
+        let filtered: Vec<&ServiceInfo> = self
+            .services
+            .iter()
+            .filter(|service| {
+                let scope_ok = match self.services_scope_filter {
+                    1 => service.scope == ServiceScope::System,
+                    2 => service.scope == ServiceScope::User,
+                    _ => true,
+                };
+                let text_ok = term.is_empty()
+                    || service.name.to_lowercase().contains(&term)
+                    || service.description.to_lowercase().contains(&term);
+                scope_ok && text_ok
+            })
+            .collect();
+        let running = self
+            .services
+            .iter()
+            .filter(|service| service.is_running())
+            .count();
+        let failed = self
+            .services
+            .iter()
+            .filter(|service| service.is_failed())
+            .count();
+
+        let chip = |id: &'static str,
+                    value: u8,
+                    label: &'static str,
+                    active: bool,
+                    enabled: bool,
+                    cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .h(px(27.))
+                .px(px(10.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(if active {
+                    color.opacity(0.5)
+                } else {
+                    theme::border()
+                })
+                .bg(if active {
+                    color.opacity(0.14)
+                } else {
+                    theme::surface()
+                })
+                .text_size(px(11.))
+                .text_color(if active { color } else { theme::text_dim() })
+                .when(!enabled, |el| el.opacity(0.4))
+                .when(enabled, |el| {
+                    el.cursor_pointer()
+                        .hover(|style| style.border_color(color.opacity(0.5)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.services_scope_filter = value;
+                            cx.notify();
+                        }))
+                })
+                .child(label)
+        };
+
+        let toolbar =
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .flex_wrap()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .h(px(22.))
+                                .px(px(8.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(6.))
+                                .bg(color.opacity(0.12))
+                                .text_size(px(10.5))
+                                .text_color(color)
+                                .child(manager.map(|manager| manager.label()).unwrap_or(i18n::tr(
+                                    "未检测到服务管理器",
+                                    "No service manager",
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(theme::text_muted())
+                                .child(tf!(
+                                    "运行中 {} · 失败 {} · 共 {} 个",
+                                    "{} running · {} failed · {} total",
+                                    running,
+                                    failed,
+                                    self.services.len()
+                                )),
+                        )
+                        .when(self.services_loading, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme::accent())
+                                    .child(i18n::tr("正在刷新…", "Refreshing…")),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(chip(
+                            "services-scope-all",
+                            0,
+                            i18n::tr("全部", "All"),
+                            self.services_scope_filter == 0,
+                            true,
+                            cx,
+                        ))
+                        .child(chip(
+                            "services-scope-system",
+                            1,
+                            i18n::tr("系统", "System"),
+                            self.services_scope_filter == 1,
+                            true,
+                            cx,
+                        ))
+                        .child(chip(
+                            "services-scope-user",
+                            2,
+                            i18n::tr("用户", "User"),
+                            self.services_scope_filter == 2,
+                            user_scope_available,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .id("services-refresh")
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .h(px(27.))
+                                .px(px(9.))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(theme::border())
+                                .bg(theme::surface())
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .text_color(theme::text_dim())
+                                .hover(|style| {
+                                    style
+                                        .border_color(theme::border_strong())
+                                        .text_color(theme::text())
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| this.refresh_services(cx)))
+                                .child(icon("refresh", 12., theme::text_muted()))
+                                .child(i18n::tr("刷新", "Refresh")),
+                        ),
+                );
+
+        let body: AnyElement = if let Some(err) = &self.services_error {
+            empty_state(
+                "alert",
+                theme::danger(),
+                i18n::tr("无法读取系统服务", "Unable to read system services"),
+                err,
+            )
+            .into_any_element()
+        } else if self.services.is_empty() && self.services_loading {
+            empty_state(
+                "server",
+                color,
+                i18n::tr("正在加载系统服务…", "Loading system services…"),
+                i18n::tr(
+                    "首次打开服务页时读取 systemd / OpenRC 服务列表。",
+                    "The systemd / OpenRC service list is read when the Services page is first opened.",
+                ),
+            )
+            .into_any_element()
+        } else if self.services.is_empty() {
+            empty_state(
+                "server",
+                color,
+                i18n::tr("未发现系统服务", "No system services found"),
+                i18n::tr(
+                    "TuxLens 通过 systemctl（systemd）或 rc-status（OpenRC）读取服务列表。",
+                    "TuxLens reads the service list through systemctl (systemd) or rc-status (OpenRC).",
+                ),
+            )
+            .into_any_element()
+        } else if filtered.is_empty() {
+            empty_state(
+                "search",
+                theme::text_muted(),
+                i18n::tr("没有匹配的服务", "No matching services"),
+                i18n::tr(
+                    "修改顶部搜索框或切换范围筛选。",
+                    "Adjust the search box or change the scope filter.",
+                ),
+            )
+            .into_any_element()
+        } else {
+            let mut list = div().flex().flex_col().gap(px(8.));
+            for service in filtered {
+                list = list.child(self.render_service_row(service, cx));
+            }
+            list.into_any_element()
+        };
+
+        div()
+            .id("services-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .track_scroll(&self.services_scroll)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .px(px(22.))
+                    .pt(px(4.))
+                    .pb(px(24.))
+                    .child(toolbar)
+                    .child(body),
+            )
+            .into_any_element()
     }
 }
 

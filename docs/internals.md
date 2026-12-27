@@ -6,11 +6,11 @@ This document describes how TuxLens is put together: the data flow from `/proc` 
 
 ## Design principles
 
-1. **Linux only, no shelling out.** Every metric and process attribute comes from `/proc`, `/etc/os-release` or libc calls. There is no `ps`, `top`, `lsof` or helper daemon.
+1. **Linux only, no shelling out for metrics.** Every metric and process attribute comes from `/proc`, `/sys`, `/etc/os-release` or libc calls. There is no `ps`, `top`, `lsof` or helper daemon. The only external commands are the distribution's `systemctl`, `rc-status`, `rc-service` and `rc-update`, used exclusively by the opt-in Services page in background workers when it is opened, refreshed or performs a confirmed action.
 2. **Grouping logic is UI-independent.** Rules, condition trees, references and evaluation live in `src/model.rs` with no GPUI types, so they can be unit tested and extended in isolation.
 3. **One evaluation engine for everything.** Built-in categories, custom dynamic groups, static groups, group references and rule references all resolve through `GroupEvaluator`.
 4. **Live by construction.** Member counts, rule previews and editor draft previews are recomputed from the latest snapshot, not stored counters.
-5. **Read-only sampling, explicit control.** Metrics collection never modifies the system. Signals, niceness and CPU affinity are only sent after an explicit, confirmed user action, directly through libc, and only for processes owned by the same user; there is no helper daemon or privilege escalation.
+5. **Read-only sampling, explicit control.** Metrics collection never modifies the system. Signals, niceness and CPU affinity are only sent after an explicit, confirmed user action, directly through libc, and only for processes owned by the same user; service start / stop / restart / enable / disable is likewise only sent after confirmation, through the system's service manager. There is no bundled helper daemon or privilege escalation.
 6. **Runtime theming and localization.** Colors resolve through semantic `theme::*()` tokens backed by a dark/light palette, and UI text goes through `i18n::tr(zh, en)` / `tf!`. Switching either global and notifying windows retranslates and recolors the next frame without restarting.
 
 ## Project layout
@@ -20,21 +20,22 @@ src/
   main.rs              Window bootstrap, asset source, icon, key bindings, initial focus
   model.rs             Domain types, rules, condition tree, built-in rules, evaluator, search, localized summaries, tests
   system.rs            Linux collector: /proc parsers, classification, rate deltas, tests
-  devices.rs           sysfs/proc hardware sampler: CPU topology/frequency/temps, memory extras, GPU, NPU, disks, network, batteries, tests
+  devices.rs           sysfs/proc hardware sampler: CPU topology/frequency|base|cache, fans/temps, process/thread/handle counters, memory extras, GPU, NPU, disks (incl. I/O utilization), network (incl. wireless signal), batteries, tests
   apps.rs              .desktop scanner + Flatpak/systemd app detection + per-app grouping, tests
   process_ctl.rs       libc signals, niceness, CPU affinity, tests
   store.rs             XDG config path, groups/rules load/save, sanitization, starter groups, tests
   settings.rs          Theme/language preferences, settings.json persistence, KDE/GTK/GNOME + locale detection, SettingsController, tests
   rules.rs             Shared RulesController for custom rules (persistence, reference counts, validation), tests
+  services.rs          systemd / OpenRC service listing, command execution, confirmed action helpers and parser tests
   settings_window.rs   Standalone tabbed settings dialog (Appearance / Language / Custom Rules, rule editor + kind picker overlays, status, Done button, version chip opening About)
   about.rs             Standalone About window, version/author/license constants, upstream URL opener, tests
   i18n.rs              Runtime Language (Zh/En), tr(zh, en), tf! format macro and plural helper
   text_input.rs        Single-line text input entity (trimmed from GPUI's input example), theme-aware colors and placeholder updates
   theme.rs             Dark/light palettes, Appearance global, semantic color tokens, previews, fonts
   widgets.rs           Icons, icon tiles, meters, line charts, dual-line chart, core bars
-  app.rs               Application state, sampler/poller, header, metrics, list, overview, detail panel, settings window handle, shortcuts
-  app/modals.rs        Group editor (condition tree + static member picker), delete confirm, signal confirm, process options, option picker, live language refresh
-  app/monitor.rs       Apps view and app detail panel, hardware pages (CPU/memory/GPU/NPU/storage/network/battery), process/app action buttons
+  app.rs               Application state, sampler/poller, services worker poller, header, metrics, compact view, list, overview, detail panel (incl. threads), settings window handle, shortcuts
+  app/modals.rs        Group editor (condition tree + static member picker), delete confirm, signal confirm, service action confirm, process options, option picker, live language refresh
+  app/monitor.rs       Apps view and app detail panel, hardware pages (CPU/memory/GPU/NPU/storage/network/battery/cooling), services page, process/app/service action buttons
 assets/icons/*.svg     Embedded icons, tinted through currentColor
 assets/tuxlens*.svg/png App icon (assets/tuxlens.png is the embedded/packaged icon)
 packaging/             me.whynbnb.tuxlens.desktop, AppStream metainfo, install.sh, release/package builders, arch/PKGBUILD
@@ -54,12 +55,14 @@ docs/                  Bilingual manual (this file + features) and screenshots
 ```
 
 - A background thread named `tuxlens-sampler` owns the stateful `Collector`.
-- Each sample reads system counters, computes deltas against the previous sample, calls `DeviceSampler::sample(dt)` for the hardware snapshot (CPU extras, GPUs, NPUs, disks, interfaces, batteries) and sends a complete `SystemSnapshot` through an `mpsc` channel.
+- Each sample reads system counters, computes deltas against the previous sample, calls `DeviceSampler::sample(dt)` for the hardware snapshot (CPU extras including fans / caches / process / thread / handle counters, GPUs, NPUs, disks, interfaces, batteries) and sends a complete `SystemSnapshot` through an `mpsc` channel.
 - The first sample is sent immediately without rate deltas; a second sample follows after about 280 ms so CPU percentages are populated almost instantly. Later samples run once per second.
 - The UI poller is a GPUI task that wakes every 160 ms, drains the channel and keeps only the newest snapshot. It updates history charts (CPU, memory, load, network, disk, first-GPU utilization), recomputes all group and category memberships, rebuilds the filtered/sorted row list and the per-app rows (`apps::build_app_groups`), and refreshes live previews if a group or rule editor is open.
 - `AppIndex::load()` scans `.desktop` files once at startup (XDG data directories, Flatpak exports, Snap desktop directory). The app rows are rebuilt from the latest snapshot and the current search text; app names, comments and identifiers are stored per language so they follow UI language switches without rescanning.
 - If the UI is paused, incoming snapshots are discarded. The sampler keeps running so its delta counters stay valid; resuming does not produce a spike.
-- Selecting a process stores its PID in a shared `Arc<Mutex<Option<u32>>>` read by the sampler and sends a wake signal. The next sample also reads `smaps_rollup` and counts `/proc/PID/fd` for that process only, avoiding the cost on every process every second.
+- Selecting a process stores its PID in a shared `Arc<Mutex<Option<u32>>>` read by the sampler and sends a wake signal. The next sample also reads `smaps_rollup`, counts `/proc/PID/fd` and reads `/proc/PID/task/*/stat` for per-thread CPU breakdown for that process only, avoiding the cost on every process every second. Thread tick snapshots are cleared when the selected PID changes.
+- System services are fetched on demand: `refresh_services()` spawns a `tuxlens-services` thread that runs `services::load_services()` and sends a `ServiceMessage` through an `mpsc` channel; `spawn_services_poller` polls that channel every 120 ms and updates the cached service list, error and loading state. Confirmed actions spawn a `tuxlens-service-action` thread which sends a `ServiceMessage::Action` result; the toast reports it and the list refreshes. Nothing is polled while the Services page is closed.
+- Compact view is a UI-only state on the main window: polling, history and services keep running, while the render tree swaps the sidebar / workspace for a minimal header and 2×2 grid of the existing metric cards. Entering compact requests a 780 × 450 window size and leaving restores the saved size; on Wayland the compositor may keep the current size and the dashboard stays centered.
 - Clicking refresh sends a wake signal; the sampler drains pending wake-ups and samples immediately.
 - `SettingsController` is a shared GPUI `Entity` created before the main window. It loads `settings.json`, detects the system appearance/locale, applies the `theme` and `i18n` globals, and runs a foreground polling task (every 1.8 s) so `System` preferences follow desktop changes. The main window, the settings dialog and the About dialog observe it. On a language change the main window marks `language_dirty`; its next render updates input placeholders and rebuilds an open picker in place via `modals::refresh_language`, preserving its search text. The About dialog exposes the two-component UI version (`about::VERSION`), opens the upstream URL through `xdg-open` with a `gio open` fallback and copies it via the GPUI clipboard.
 - `RulesController` is a shared GPUI `Entity` created inside `TuxLensApp::new` from the loaded state. It owns the persisted user rules plus a mirror of the main window's groups (kept in sync after group saves, deletes and process additions) so the settings **Custom Rules** tab can compute reference counts and persist `groups.json` independently. Rule changes notify the controller; the main window observes it, replaces `saved_rules`, rebuilds memberships and repaints. The latest process list is mirrored into `Arc<Mutex<Vec<ProcessInfo>>>` on each rebuild so the settings rule editor can show a live snapshot preview without sharing the sampler thread.
@@ -69,6 +72,7 @@ docs/                  Bilingual manual (this file + features) and screenshots
 | Data | Source |
 | --- | --- |
 | CPU totals and per-core times | `/proc/stat` (`cpu` and `cpuN` lines, user/nice/system/idle/iowait/irq/softirq/steal) |
+| System process / thread / handle counters | numeric entries in `/proc`, `/proc/loadavg` (total scheduling entities after `/`), `/proc/sys/fs/file-nr` (allocated file handles) |
 | Memory, cache, swap | `/proc/meminfo` (`MemTotal`, `MemAvailable`, `MemFree`, `Buffers`, `Cached`, `SReclaimable`, `Shmem`, `SwapTotal`, `SwapFree`) |
 | Load average | `/proc/loadavg` |
 | Uptime / boot time | `/proc/uptime` |
@@ -84,17 +88,19 @@ docs/                  Bilingual manual (this file + features) and screenshots
 | Selected-process details | `/proc/PID/smaps_rollup` (`Pss`, `SwapPss`) and entry count of `/proc/PID/fd` |
 | Host info | `gethostname` / `/etc/hostname`, `/etc/os-release`, `/proc/sys/kernel/osrelease`, `/proc/cpuinfo` |
 | Clock tick / page size | `sysconf(_SC_CLK_TCK)`, `sysconf(_SC_PAGESIZE)` |
-| CPU topology, frequency, temperatures | `/proc/cpuinfo` (`physical id`, `core id`, flags), `/sys/devices/system/cpu/cpu*/cpufreq/{scaling_cur_freq,cpuinfo_max_freq}`, `/sys/class/hwmon/hwmon*/{name,temp*_input,temp*_label}` |
+| CPU topology, frequency, temperatures, fans, caches | `/proc/cpuinfo` (`physical id`, `core id`, flags), `/sys/devices/system/cpu/cpu*/cpufreq/{scaling_cur_freq,cpuinfo_max_freq,base_frequency}`, `/sys/devices/system/cpu/cpu0/cache/index*/{level,type,size}`, `/sys/class/hwmon/hwmon*/{name,temp*_input,temp*_label,fan*_input,fan*_label}` |
 | Memory extras | `/proc/meminfo` (`Buffers`, `Shmem`, `Slab`, `SReclaimable`, `SwapCached`, `Dirty`, `Writeback`, `AnonPages`) |
 | GPU | `/sys/class/drm/card*/device/{uevent,gpu_busy_percent,mem_info_vram_*,mem_info_gtt_*,pp_dpm_mclk}` + driver symlink, `device/hwmon/*/{temp1_input,power1_average,power1_input,power1_cap,freq1_input}`, optional `/proc/driver/nvidia/gpus/*/information` for NVIDIA model names |
 | NPU | `/sys/class/accel/accel*/device/{uevent,power/runtime_status,power/runtime_suspended_time}` |
-| Per-disk details | `/sys/block/*/{size,removable,ro,queue/rotational,stat,device/model,device/device/current_link_speed}`, `/proc/mounts` |
-| Per-interface details | `/sys/class/net/*/{operstate,speed,address,mtu,type,wireless,bridge,device}`, `/proc/net/dev`, `getifaddrs` for IPv4/IPv6 |
+| Per-disk details | `/sys/block/*/{size,removable,ro,queue/rotational,stat,device/model,device/device/current_link_speed}`, `/proc/mounts`; `stat` field 10 (`io_ticks`) gives I/O utilization per sample window |
+| Per-interface details | `/sys/class/net/*/{operstate,speed,address,mtu,type,wireless,bridge,device}`, `/proc/net/dev`, `/proc/net/wireless` (Wi-Fi link quality / signal / noise), `getifaddrs` for IPv4/IPv6 |
 | Battery | `/sys/class/power_supply/*` with `type=Battery` (`capacity`, `status`, `power_now` or `current_now × voltage_now`, `energy_*` / `charge_* × voltage_now`, `temp`, `cycle_count`, `technology`, manufacturer / model) |
 | Applications | `.desktop` entries under `$XDG_DATA_HOME/applications`, `$XDG_DATA_DIRS/*/applications`, Flatpak export directories and `/var/lib/snapd/desktop/applications`; Flatpak IDs from systemd cgroups / `flatpak run`; systemd `app-*.scope` cgroups |
+| Per-thread details (selected process) | `/proc/PID/task/*/stat` (comm, state, utime, stime, nice, priority, starttime) |
 | Process control | `kill(2)`, `setpriority(PRIO_PROCESS)`, `sched_getaffinity` / `sched_setaffinity` via libc |
+| System services | `systemctl [--user] list-units\|list-unit-files\|start\|stop\|restart\|enable\|disable`, `rc-status --all`, `rc-service`, `rc-update` (executed in background workers), `/etc/runlevels` enablement check |
 
-Process CPU percent is computed as `delta_process_ticks / delta_total_cpu_ticks × ncpu × 100`, so 100% equals one fully occupied logical core. PID reuse is detected by comparing `starttime`; a mismatched start time resets deltas. Per-process disk rates divide the byte delta by wall-clock elapsed time between samples.
+Process CPU percent is computed as `delta_process_ticks / delta_total_cpu_ticks × ncpu × 100`, so 100% equals one fully occupied logical core. Per-thread percentages use the same formula over `/proc/PID/task/TID/stat` while the process is selected. PID reuse is detected by comparing `starttime`; a mismatched start time resets deltas. Per-process disk rates divide the byte delta by wall-clock elapsed time between samples; per-device I/O utilization is the `io_ticks` delta divided by the sample interval in milliseconds.
 
 ## Data model & JSON schema
 
@@ -209,7 +215,7 @@ In this example, the group means: *container processes OR desktop processes whos
 
 ### Load sanitization and starter data
 
-- If `groups.json` does not exist, four starter groups are built in memory (see [Features § Persistence](features.md#13-persistence)). They are not written until the first save.
+- If `groups.json` does not exist, four starter groups are built in memory (see [Features § Persistence](features.md#15-persistence)). They are not written until the first save.
 - On load, groups are normalized (root condition wrapped in a `group` node if needed, blank name filled, blank icon defaulted). Duplicate group IDs and duplicate rule IDs are dropped.
 - Any user rule whose ID collides with a built-in ID is dropped; built-ins always win.
 - Corrupt JSON is logged and left untouched; TuxLens continues with empty in-memory groups and rules.
@@ -330,7 +336,7 @@ No code is required: create a group in the UI, combine conditions, save. For man
 
 ```bash
 cargo run                     # debug build
-cargo test                    # 45 unit tests
+cargo test                    # 52 unit tests
 cargo check                   # warning-free
 cargo build --release         # optimized binary at target/release/tuxlens
 ./packaging/install.sh        # build + install for the current user
@@ -348,7 +354,7 @@ cargo build --release         # optimized binary at target/release/tuxlens
   - The script finishes by writing `dist/SHA256SUMS`. `VERSION` and `PKGREL` environment variables can override the version read from `Cargo.toml` and the packaging release (`1`). When bumping a release, keep the `Cargo.toml` version, `packaging/me.whynbnb.tuxlens.metainfo.xml` `<release>` entry and `packaging/arch/PKGBUILD` default in sync.
 - **CI.** `.github/workflows/release.yml` triggers on `v*` tags. The Ubuntu 24.04 job validates the desktop file and AppStream metadata, then builds the AppImage and `.deb`; the `archlinux:base-devel` container job builds the pacman package as a non-root user; the final job merges both artifact sets, regenerates `SHA256SUMS` and attaches everything to the GitHub Release. Building the `.deb` / AppImage on Ubuntu rather than Arch keeps their glibc requirement at the runner's baseline.
 
-Test suites cover wildcard matching, descendant expansion, hard exclusions, `any`-negation inclusion, group references and cycles, rule-library references and live updates, built-in categories, static groups, process-adding semantics (including duplicate leaves under negated roots), empty/negated groups, dangling references, search syntax and size parsing, JSON round-trips including camelCase node reference fields, persistence sanitization, settings serialization and preference resolution, KDE/GTK theme detection and locale fallback, `/proc` stat parsing (including priority), CPU delta math, disk filtering, classification examples, meminfo parsing and extra memory fields, CPU topology parsing, GPU DPM frequency parsing, network kind classification, `.desktop` parsing, Flatpak / cgroup ID extraction, app grouping and filtering, self CPU-affinity reading, real SIGSTOP / SIGCONT / SIGTERM delivery to a child process, About version/upstream metadata consistency with `Cargo.toml`, and rule-value validation.
+Test suites cover wildcard matching, descendant expansion, hard exclusions, `any`-negation inclusion, group references and cycles, rule-library references and live updates, built-in categories, static groups, process-adding semantics (including duplicate leaves under negated roots), empty/negated groups, dangling references, search syntax and size parsing, JSON round-trips including camelCase node reference fields, persistence sanitization, settings serialization and preference resolution, KDE/GTK theme detection and locale fallback, `/proc` stat parsing (including priority), CPU delta math, disk filtering, classification examples, meminfo parsing and extra memory fields, CPU topology parsing, cache size / loadavg / wireless parsing, GPU DPM frequency parsing, network kind classification, `.desktop` parsing, Flatpak / cgroup ID extraction, app grouping and filtering, self CPU-affinity reading, real SIGSTOP / SIGCONT / SIGTERM delivery to a child process, About version/upstream metadata consistency with `Cargo.toml`, rule-value validation, and systemd unit / unit-file / OpenRC `rc-status` parsing plus service state helpers.
 
 ### Debug demo hooks
 
@@ -369,14 +375,16 @@ Debug builds (`debug_assertions`) support `TUXLENS_DEMO` to open a specific UI s
 | `about` | Open the standalone About dialog |
 | `apps` | Open the Apps view |
 | `app-detail` | Open the Apps view and select the first listed app after the first snapshot |
-| `cpu`, `memory`, `gpu`, `npu`, `storage`, `network`, `battery` | Open the corresponding hardware page |
+| `cpu`, `memory`, `gpu`, `npu`, `storage`, `network`, `battery`, `cooling` (or `fans`) | Open the corresponding hardware page |
+| `services` | Open the Services page and start loading the real systemd / OpenRC service list |
+| `compact` | Enter Compact view (used with a source build to capture the compact dashboard) |
 | `select` | Select the best-matching running process after the first snapshot (see below) |
 | `process-options` | Select the process (via `TUXLENS_SELECT`) and open its Process Options dialog |
 | `signal` | Select the process (via `TUXLENS_SELECT`) and open the End Process confirmation dialog without confirming |
 
 `select` pairs with `TUXLENS_SELECT=<substring>` (default `firefox`) to choose the non-kernel process with the largest RSS whose name contains the substring, and with `TUXLENS_DEMO_SCROLL=<pixels>` to scroll the detail panel for screenshots. Combined with `TUXLENS_DEMO=...`, debug builds also accept `TUXLENS_DEMO_SWITCH=en-light|en-dark|zh-light|zh-dark`, which calls the settings controller after 1.5 s while the selected demo state (for example an open picker or the settings dialog) stays on screen, validating live theme/language switching and the picker rebuild. Demo data is never saved automatically; saving from a demo editor would persist it, so use a temporary `XDG_CONFIG_HOME` when experimenting. (`TUXLENS_DEMO_SWITCH` does persist the simulated preferences to `settings.json`.)
 
-The screenshots in `docs/` were produced with these hooks on KDE Wayland. `main.png`, `overview.png`, `editor.png`, `rules.png`, `rule-editor.png`, `apps.png`, `cpu.png`, `gpu.png`, `storage.png`, `network.png` and `about.png` show the dark theme in Chinese; `settings.png` and `main-en-light.png` show the English UI with the light theme and were captured as active windows. Both language versions of the manual share the same screenshots.
+The screenshots in `docs/` were produced with these hooks on KDE Wayland. `main.png`, `overview.png`, `editor.png`, `rules.png`, `rule-editor.png`, `apps.png`, `cpu.png`, `gpu.png`, `storage.png`, `network.png`, `services.png`, `cooling.png`, `compact.png` and `about.png` show the dark theme in Chinese; `settings.png` and `main-en-light.png` show the English UI with the light theme and were captured as active windows. Both language versions of the manual share the same screenshots.
 
 ## Design decisions and limitations
 
@@ -389,7 +397,9 @@ The screenshots in `docs/` were produced with these hooks on KDE Wayland. `main.
 - **Why globals for theme and language?** Every view already rebuilds its element tree per frame from `theme::*()` getters and `i18n::tr` calls. A pair of process-wide atomics (active palette + active language) avoids threading a context object through hundreds of existing helpers and closures; a theme or language change simply swaps the atomics and notifies windows. The settings dialog previews both palettes through `theme::preview_palette` without changing the active one.
 - **Why parse `.desktop` files ourselves?** TuxLens avoids a GTK / GIO dependency, so the Apps view uses a small `.desktop` parser and XDG directory scan cached once at startup. Matching combines Flatpak IDs, systemd app scopes, executable names and process names, with a synthetic executable row as fallback so custom launchers never vanish.
 - **Process control without a daemon.** Signals, niceness and affinity go straight through libc (`kill`, `setpriority`, `sched_getaffinity` / `sched_setaffinity`). The UI only calls them after a confirmation dialog, reports permission errors inline / as toasts, and deliberately does not include a polkit or setuid helper. Actions therefore cover the current user's processes; root-owned processes require doing the privileged step outside TuxLens.
-- **Why best-effort hardware pages?** Linux exposes GPUs, NPUs, batteries and sensors through heterogeneous sysfs layouts. Each collector is defensive: missing files become `None`, pages show empty states or `—`, and NPU pages explicitly state when the driver exposes no utilization interface. No external probing commands are executed.
+- **Why best-effort hardware pages?** Linux exposes GPUs, NPUs, batteries, fans and sensors through heterogeneous sysfs layouts. Each collector is defensive: missing files become `None`, pages show empty states or `—`, and NPU and Cooling pages explicitly state when the driver exposes no fan / utilization interface. Hardware pages execute no external probing commands.
+- **Why commands for services?** Linux service managers expose authoritative state through D-Bus / control tools rather than readable files, and TuxLens avoids adding a D-Bus / polkit client stack. The Services page therefore invokes `systemctl` / `rc-status` in background threads only when opened, refreshed or acting after confirmation, parses the stable `--no-legend --plain` output, and delegates authorization to the desktop's normal polkit agent. No privileged helper ships with TuxLens.
+- **Why a compact view inside the same window?** Keeping one window and one app state means sampling, history, services and preference subscriptions keep working with no extra window lifecycle. On Wayland the compositor controls the final window size, so compact mode focuses on replacing the workspace with the summary dashboard and requests a smaller size only as a hint.
 - **Why a separate window instead of another modal?** The main window already layers modals, pickers and toasts; real GPUI dialog windows (`WindowKind::Dialog`, same `app_id = me.whynbnb.tuxlens` as the main window) keep settings and About independent, let the user see the main window recolor and retranslate live behind them, and are tracked by window handles (`TuxLensApp::settings_window`, `SettingsWindow::about_window`) so buttons refocus an existing dialog instead of opening duplicates. Settings itself is split into Appearance / Language / Custom Rules tabs; About stays a separate dialog from the footer instead of a tab.
 - **Why a shared RulesController?** Custom rules are edited in the settings window but evaluated in the main window (groups, category membership, rule pickers). A small GPUI entity gives both windows one source of truth and live notifications without coupling the two window structs; the settings window only keeps a process-list snapshot for editor previews.
 - **UI language** — Simplified Chinese and English are first-class UI languages; unsupported system locales fall back to English. Built-in content switches live, while user-entered names stay as typed. Adding a language means extending `i18n::Language` and supplying a branch in `tr`/`tf!`; the current two-language helper keeps call sites compact.

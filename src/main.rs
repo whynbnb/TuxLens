@@ -15,6 +15,7 @@ mod i18n;
 mod model;
 mod process_ctl;
 mod rules;
+mod services;
 mod settings;
 mod settings_window;
 mod store;
@@ -81,7 +82,7 @@ fn main() {
                 app_id: Some(APP_ID.into()),
                 focus: true,
                 icon,
-                window_min_size: Some(size(px(1340.), px(720.))),
+                window_min_size: Some(size(px(640.), px(400.))),
                 ..Default::default()
             },
             move |window, cx| {

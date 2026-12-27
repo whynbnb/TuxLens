@@ -21,9 +21,11 @@
       <li>Nested AND / OR / NOT condition trees with group and rule-library references</li>
       <li>Built-in rules and categories, live previews, and static process members</li>
       <li>Standalone settings window with System / Dark / Light themes and Chinese / English UI</li>
+      <li>Hardware pages, per-thread CPU details, systemd / OpenRC services and a compact summary view</li>
       <li xml:lang="zh_CN">支持分组与规则库引用的嵌套 AND / OR / NOT 条件树</li>
       <li xml:lang="zh_CN">内置规则与分类、实时预览以及静态进程成员</li>
       <li xml:lang="zh_CN">独立设置窗口，支持跟随系统 / 深色 / 浅色主题与简体中文 / English 界面</li>
+      <li xml:lang="zh_CN">硬件页面、每线程 CPU 明细、systemd / OpenRC 系统服务与精简视图</li>
     </ul>
   </description>
   <launchable type="desktop-id">me.whynbnb.tuxlens.desktop</launchable>
@@ -41,7 +43,7 @@
   <releases>
     <release version="0.1" date="2026-12-27">
       <description>
-        <p>Linux resource viewer with composable custom process groups, apps view, hardware pages, explicit process control, tabbed settings (appearance, language and custom rules), about window, themes and bilingual UI.</p>
+        <p>Linux resource viewer with composable custom process groups, apps view, hardware and cooling pages, per-thread CPU details, systemd / OpenRC services, compact summary view, explicit process control, tabbed settings (appearance, language and custom rules), about window, themes and bilingual UI.</p>
       </description>
     </release>
   </releases>

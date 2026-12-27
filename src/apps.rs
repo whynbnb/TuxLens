@@ -706,6 +706,7 @@ Icon=org.gnome.Nautilus\nStartupWMClass=org.gnome.Nautilus\n\n[Desktop Action Ne
             pss_bytes: None,
             swap_bytes: None,
             open_fds: None,
+            thread_list: Vec::new(),
         };
         let processes = vec![
             proc(

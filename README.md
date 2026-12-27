@@ -20,8 +20,10 @@
 
 - **System strip** — CPU (total, user/system, per-core bars, trend), memory (used / cached), network throughput (RX/TX), load average and disk I/O, all read directly from `/proc`.
 - **Process list** — CPU%, RSS, threads, PID, user and kind; sortable columns; live search and query conditions; pause and immediate refresh.
-- **Process details** — command line, cgroup, start time, priority / nice, accumulated CPU time, controlling terminal, open FDs, RSS / PSS / private / shared / virtual / swap breakdown, and per-process CPU / memory trends.
-- **Apps & hardware pages** — per-app aggregation (CPU, memory, disk I/O, app detail and app-wide process control) from `.desktop` entries, Flatpak IDs and systemd app scopes; Processor, Memory, GPU, NPU, Storage, Network and Battery pages with live graphs, temperatures, frequencies, power, sensors and hardware details.
+- **Process details** — command line, cgroup, start time, priority / nice, accumulated CPU time, controlling terminal, open FDs, RSS / PSS / private / shared / virtual / swap breakdown, per-thread CPU breakdown, and per-process CPU / memory trends.
+- **Apps & hardware pages** — per-app aggregation (CPU, memory, disk I/O, app detail and app-wide process control) from `.desktop` entries, Flatpak IDs and systemd app scopes; Processor (base / max / current frequency, cache levels, system process / thread / handle counters), Memory, GPU, NPU, Storage (including per-device I/O utilization), Network (including Wi-Fi signal) and Battery pages with live graphs, temperatures, frequencies, power and hardware details, plus **Cooling & Fans** for hwmon fan speeds and temperatures.
+- **System services** — lists systemd system and user services or OpenRC services with state, enablement, scope and text filters; start, stop, restart, enable and disable each ask for explicit confirmation first, run asynchronously and refresh the list.
+- **Compact view** — the header box button (or `Esc`) swaps the whole workspace for a minimal top bar and a 2×2 grid of the four live metric cards for at-a-glance monitoring.
 - **Process control** — after explicit confirmation: end, halt, continue or kill a process or every process of an app, plus niceness presets and per-CPU affinity editing for the current user's processes.
 - **Custom groups** — dynamic `AND / OR / NOT` condition trees (up to 4 nested levels in the editor), 19 Linux-native rule kinds, read-only built-in rules plus reusable custom rules, group references with cycle protection, static members by executable identity, include-descendants with hard exclusions, and live previews.
 - **Rule library** — 17 built-in rules and user-defined named rules, managed in **Settings → Custom Rules**; edit a rule once and every group that references it updates immediately.
@@ -75,17 +77,17 @@ The README gives the overview; the complete manual lives in `docs/` in both Engl
 
 | Document | English | 简体中文 | What it covers |
 | --- | --- | --- | --- |
-| **Features & Usage** | [docs/features.md](docs/features.md) | [docs/features.zh-CN.md](docs/features.zh-CN.md) | Every screen, building dynamic / static groups, rule library, search syntax, built-in rule & rule-kind reference, shortcuts, persistence, limitations |
+| **Features & Usage** | [docs/features.md](docs/features.md) | [docs/features.zh-CN.md](docs/features.zh-CN.md) | Every screen, building dynamic / static groups, rule library, services, compact view, search syntax, built-in rule & rule-kind reference, shortcuts, persistence, limitations |
 | **Internals & Extending** | [docs/internals.md](docs/internals.md) | [docs/internals.zh-CN.md](docs/internals.zh-CN.md) | Architecture and data flow, `/proc` data sources, JSON schema, evaluation semantics, extending rule kinds and built-in rules, debug screenshot hooks |
 
-More screenshots: [settings dialog](docs/settings.png) · [custom rules tab](docs/rules.png) · [rule editor](docs/rule-editor.png) · [about dialog](docs/about.png) · [English light theme](docs/main-en-light.png) · [apps view](docs/apps.png) · [processor](docs/cpu.png) · [GPU](docs/gpu.png) · [network](docs/network.png) · [storage](docs/storage.png) · [group overview](docs/overview.png) · [group editor](docs/editor.png) · [rule library](docs/rules.png). They are captured from debug builds with demo data; see [Internals § Development & screenshots](docs/internals.md#development--screenshots).
+More screenshots: [settings dialog](docs/settings.png) · [custom rules tab](docs/rules.png) · [rule editor](docs/rule-editor.png) · [about dialog](docs/about.png) · [services](docs/services.png) · [cooling & fans](docs/cooling.png) · [compact view](docs/compact.png) · [English light theme](docs/main-en-light.png) · [apps view](docs/apps.png) · [processor](docs/cpu.png) · [GPU](docs/gpu.png) · [network](docs/network.png) · [storage](docs/storage.png) · [group overview](docs/overview.png) · [group editor](docs/editor.png). They are captured from debug builds with demo data; see [Internals § Development & screenshots](docs/internals.md#development--screenshots).
 
 ## Notes
 
 - The application UI ships in **Simplified Chinese and English**; pick either one or follow the system locale in Settings. Custom group, rule and static-member names are user data and are never rewritten by a language switch. Documentation is maintained in both languages.
-- Sampling is read-only; process signals, niceness and CPU affinity are changed only when you explicitly confirm an action, and only for processes owned by the same user (no root helper / privilege escalation).
+- Sampling is read-only; process signals, niceness and CPU affinity are changed only when you explicitly confirm an action, and only for processes owned by the same user (no root helper / privilege escalation). System services are controlled only after explicit confirmation through the distribution's `systemctl` / OpenRC commands; system-scope changes may prompt for polkit authorization, and TuxLens bundles no privileged helper.
 - Process classification is a cgroup/terminal heuristic, not a security boundary. Refine it with custom rules where needed.
-- See [Features § Known limitations](docs/features.md#14-known-limitations) for permission and measurement caveats.
+- See [Features § Known limitations](docs/features.md#16-known-limitations) for permission and measurement caveats.
 
 ## License
 
