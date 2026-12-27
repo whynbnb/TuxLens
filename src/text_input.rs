@@ -6,10 +6,10 @@ use std::rc::Rc;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, Hsla, InspectorElementId,
+    Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, InspectorElementId,
     KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
     Pixels, Point, Render, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window,
-    actions, div, fill, point, prelude::*, px, relative, rgba, size,
+    actions, div, fill, point, prelude::*, px, relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -46,9 +46,6 @@ pub struct TextInput {
     is_selecting: bool,
     on_change: Option<TextCallback>,
     on_submit: Option<TextCallback>,
-    placeholder_color: Hsla,
-    cursor_color: Hsla,
-    selection_color: Hsla,
 }
 
 impl TextInput {
@@ -73,9 +70,19 @@ impl TextInput {
             is_selecting: false,
             on_change,
             on_submit,
-            placeholder_color: rgba(0x6c8196cc).into(),
-            cursor_color: rgba(0x2dd4bfff).into(),
-            selection_color: rgba(0x2dd4bf33).into(),
+        }
+    }
+
+    /// Update the placeholder text, e.g. after a UI language switch.
+    pub fn set_placeholder(
+        &mut self,
+        placeholder: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        let placeholder = placeholder.into();
+        if self.placeholder != placeholder {
+            self.placeholder = placeholder;
+            cx.notify();
         }
     }
 
@@ -556,8 +563,11 @@ impl Element for TextElement {
         let cursor = input.cursor_offset();
         let style = window.text_style();
 
+        let placeholder_color = crate::theme::text_muted().opacity(0.85);
+        let cursor_color = crate::theme::accent();
+        let selection_color = crate::theme::accent().opacity(0.22);
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), input.placeholder_color)
+            (input.placeholder.clone(), placeholder_color)
         } else {
             (content.clone(), style.color)
         };
@@ -613,7 +623,7 @@ impl Element for TextElement {
                         point(bounds.left(), bounds.top()),
                         size(px(1.6), bounds.bottom() - bounds.top()),
                     ),
-                    input.cursor_color,
+                    cursor_color,
                 )),
             )
         } else if selected_range.is_empty() {
@@ -624,7 +634,7 @@ impl Element for TextElement {
                         point(bounds.left() + cursor_pos, bounds.top()),
                         size(px(1.6), bounds.bottom() - bounds.top()),
                     ),
-                    input.cursor_color,
+                    cursor_color,
                 )),
             )
         } else {
@@ -640,7 +650,7 @@ impl Element for TextElement {
                             bounds.bottom(),
                         ),
                     ),
-                    input.selection_color,
+                    selection_color,
                 )),
                 None,
             )

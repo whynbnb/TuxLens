@@ -8,7 +8,10 @@ compile_error!(
 
 mod app;
 mod assets;
+mod i18n;
 mod model;
+mod settings;
+mod settings_window;
 mod store;
 mod system;
 mod text_input;
@@ -25,7 +28,13 @@ use gpui_platform::application;
 
 use crate::assets::Assets;
 
-const WINDOW_TITLE: &str = "TuxLens — Linux 资源洞察";
+/// Window icon shared by the main window and the settings dialog. X11 uses it
+/// directly; Wayland desktops pick up the installed `.desktop` icon.
+pub(crate) fn window_icon() -> Option<Arc<image::RgbaImage>> {
+    image::load_from_memory(include_bytes!("../assets/tuxlens.png"))
+        .ok()
+        .map(|image| Arc::new(image.to_rgba8()))
+}
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
@@ -40,16 +49,23 @@ fn main() {
         })
         .detach();
 
-        let icon = image::load_from_memory(include_bytes!("../assets/tuxlens.png"))
-            .ok()
-            .map(|image| Arc::new(image.to_rgba8()));
+        // Load persisted appearance/language preferences and apply them
+        // before the first window is created.
+        let settings = cx.new(|cx| settings::SettingsController::new(cx));
 
+        let icon = window_icon();
         let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(WINDOW_TITLE.into()),
+                    title: Some(
+                        i18n::tr(
+                            "TuxLens — Linux 资源洞察",
+                            "TuxLens — Linux Resource Insight",
+                        )
+                        .into(),
+                    ),
                     ..Default::default()
                 }),
                 app_id: Some("tuxlens".into()),
@@ -58,9 +74,12 @@ fn main() {
                 window_min_size: Some(size(px(1340.), px(720.))),
                 ..Default::default()
             },
-            |window, cx| {
-                window.set_window_title(WINDOW_TITLE);
-                let view = cx.new(|cx| app::TuxLensApp::new(cx));
+            move |window, cx| {
+                window.set_window_title(i18n::tr(
+                    "TuxLens — Linux 资源洞察",
+                    "TuxLens — Linux Resource Insight",
+                ));
+                let view = cx.new(|cx| app::TuxLensApp::new(settings, cx));
                 // Give keyboard events (Esc to close overlays, Ctrl+C/V in
                 // inputs, ...) a deterministic initial focus target.
                 window.focus(&view.read(cx).focus_handle(cx), cx);

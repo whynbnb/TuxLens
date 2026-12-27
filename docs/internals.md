@@ -11,20 +11,24 @@ This document describes how TuxLens is put together: the data flow from `/proc` 
 3. **One evaluation engine for everything.** Built-in categories, custom dynamic groups, static groups, group references and rule references all resolve through `GroupEvaluator`.
 4. **Live by construction.** Member counts, rule previews and editor draft previews are recomputed from the latest snapshot, not stored counters.
 5. **Read-only viewer.** TuxLens never signals, kills or reniced processes.
+6. **Runtime theming and localization.** Colors resolve through semantic `theme::*()` tokens backed by a dark/light palette, and UI text goes through `i18n::tr(zh, en)` / `tf!`. Switching either global and notifying windows retranslates and recolors the next frame without restarting.
 
 ## Project layout
 
 ```text
 src/
   main.rs              Window bootstrap, asset source, icon, key bindings, initial focus
-  model.rs             Domain types, rules, condition tree, built-in rules, evaluator, search, summaries, tests
+  model.rs             Domain types, rules, condition tree, built-in rules, evaluator, search, localized summaries, tests
   system.rs            Linux collector: /proc parsers, classification, rate deltas, tests
-  store.rs             XDG config path, load/save, sanitization, starter groups, tests
-  text_input.rs        Single-line text input entity (trimmed from GPUI's input example)
-  theme.rs             Palette, fonts, category/group colors
+  store.rs             XDG config path, groups/rules load/save, sanitization, starter groups, tests
+  settings.rs          Theme/language preferences, settings.json persistence, KDE/GTK/GNOME + locale detection, SettingsController, tests
+  settings_window.rs   Standalone settings dialog (theme cards, language cards, status, error and Done button)
+  i18n.rs              Runtime Language (Zh/En), tr(zh, en), tf! format macro and plural helper
+  text_input.rs        Single-line text input entity (trimmed from GPUI's input example), theme-aware colors and placeholder updates
+  theme.rs             Dark/light palettes, Appearance global, semantic color tokens, previews, fonts
   widgets.rs           Icons, icon tiles, meters, line charts, dual-line chart, core bars
-  app.rs               Application state, sampler/poller, header, metrics, list, overview, detail panel, shortcuts
-  app/modals.rs        Group editor (condition tree + static member picker), rule library, rule editor, delete confirm, option picker
+  app.rs               Application state, sampler/poller, header, metrics, list, overview, detail panel, settings window handle, shortcuts
+  app/modals.rs        Group editor (condition tree + static member picker), rule library, rule editor, delete confirm, option picker, live language refresh
 assets/icons/*.svg     Embedded icons, tinted through currentColor
 assets/tuxlens*.svg/png App icon
 packaging/             tuxlens.desktop, install.sh
@@ -49,6 +53,7 @@ docs/                  Bilingual manual (this file + features) and screenshots
 - If the UI is paused, incoming snapshots are discarded. The sampler keeps running so its delta counters stay valid; resuming does not produce a spike.
 - Selecting a process stores its PID in a shared `Arc<Mutex<Option<u32>>>` read by the sampler and sends a wake signal. The next sample also reads `smaps_rollup` and counts `/proc/PID/fd` for that process only, avoiding the cost on every process every second.
 - Clicking refresh sends a wake signal; the sampler drains pending wake-ups and samples immediately.
+- `SettingsController` is a shared GPUI `Entity` created before the main window. It loads `settings.json`, detects the system appearance/locale, applies the `theme` and `i18n` globals, and runs a foreground polling task (every 1.8 s) so `System` preferences follow desktop changes. Both the main window and the settings dialog observe it. On a language change the main window marks `language_dirty`; its next render updates input placeholders and rebuilds an open picker in place via `modals::refresh_language`, preserving its search text.
 
 ## Linux data sources
 
@@ -75,7 +80,7 @@ Process CPU percent is computed as `delta_process_ticks / delta_total_cpu_ticks 
 
 ## Data model & JSON schema
 
-State file: `$XDG_CONFIG_HOME/tuxlens/groups.json` (fallback `~/.config/tuxlens/groups.json`), written atomically via a `.tmp` file and rename.
+Groups/rules state file: `$XDG_CONFIG_HOME/tuxlens/groups.json` (fallback `~/.config/tuxlens/groups.json`), written atomically via a `.tmp` file and rename. Appearance and language preferences live separately in `settings.json` (see [Settings file](#settings-file)).
 
 Top-level document (`PersistedState`):
 
@@ -191,6 +196,32 @@ In this example, the group means: *container processes OR desktop processes whos
 - Any user rule whose ID collides with a built-in ID is dropped; built-ins always win.
 - Corrupt JSON is logged and left untouched; TuxLens continues with empty in-memory groups and rules.
 
+### Settings file
+
+Preferences file: `$XDG_CONFIG_HOME/tuxlens/settings.json` (fallback `~/.config/tuxlens/settings.json`), written atomically through `settings.json.tmp` and rename.
+
+| Field | Type | Values | Default |
+| --- | --- | --- | --- |
+| `version` | number | Currently `1` | `1` |
+| `theme` | string | `"system"`, `"dark"`, `"light"` | `"system"` |
+| `language` | string | `"system"`, `"zh-CN"`, `"en"` (`zh`/`chinese` and `en-US`/`english` are accepted aliases) | `"system"` |
+
+```json
+{
+  "version": 1,
+  "theme": "system",
+  "language": "system"
+}
+```
+
+- Missing fields are filled from `Settings::default()`; unknown fields are ignored. Corrupt JSON is logged and defaults are used, leaving the file untouched until the user next changes a preference.
+- `SettingsController::set_theme` / `set_language` update the in-memory preference, call `theme::set_appearance` / `i18n::set_language`, persist atomically, record any save error for the settings dialog, and notify observers. A theme-only change repaints; a language change additionally sets `language_dirty` in the main window so placeholders and pickers are rebuilt on the next render.
+- System detection (`settings.rs`): KDE/Plasma uses the perceived luminance of `[Colors:Window] BackgroundNormal` in `kdeglobals` (or the `ColorScheme` name); other desktops probe `GTK_THEME`, GTK 3/4 `settings.ini`, GNOME `GSettings` (`color-scheme`, then `gtk-theme`), KDE config and `COLORFGBG`, in that order. Locale resolution follows GNU gettext precedence (`LC_ALL`, `LC_MESSAGES`, `LANG`, `LANGUAGE`), falls back to `plasma-localerc`, `/etc/locale.conf` and `/etc/default/locale` when no variables exist, supports `zh*` → Chinese and `en*`/`C`/`POSIX` → English, and sends unsupported locales to English. When nothing theme-related is detectable the original dark palette is used.
+- With **System** selected the polling task calls `refresh_system`; if the detected theme or locale changed, it updates the cached system values, re-applies runtime globals and notifies observers. Explicit Dark/Light/Chinese/English preferences ignore system changes but still update the System card descriptions.
+- Locale strings are never persisted for built-in content: `builtin_rules()` now builds a fresh `Vec<SavedRule>` on every call so built-in names, details and condition summaries follow the active language. `Choice` labels also store both languages, and `RuleKind`/`ProcessKind`/`ProcessCategory` labels resolve through `tr`. User-authored group, rule and member names are data and are left untouched. Starter groups are generated in whichever language is active when no groups file exists.
+
+Adding a new UI string: wrap static text in `i18n::tr("中文", "English")`, formatted text in `tf!("中文 {value}", "English {value}")` (both branches must use the same arguments), and plural-aware English in `i18n::plural(n, "process", "processes")`. Chinese is the default test language; keep the Chinese branch first.
+
 ## Evaluation semantics
 
 The reference implementation is `GroupEvaluator` in `src/model.rs`.
@@ -281,13 +312,13 @@ No code is required: create a group in the UI, combine conditions, save. For man
 
 ```bash
 cargo run                     # debug build
-cargo test                    # 28 unit tests
+cargo test                    # 33 unit tests
 cargo check                   # warning-free
 cargo build --release         # optimized binary at target/release/tuxlens
 ./packaging/install.sh        # build + install for the current user
 ```
 
-Test suites cover wildcard matching, descendant expansion, hard exclusions, `any`-negation inclusion, group references and cycles, rule-library references and live updates, built-in categories, static groups, process-adding semantics (including duplicate leaves under negated roots), empty/negated groups, dangling references, search syntax and size parsing, JSON round-trips including camelCase node reference fields, persistence sanitization, `/proc` stat parsing, CPU delta math, disk filtering, classification examples and meminfo parsing.
+Test suites cover wildcard matching, descendant expansion, hard exclusions, `any`-negation inclusion, group references and cycles, rule-library references and live updates, built-in categories, static groups, process-adding semantics (including duplicate leaves under negated roots), empty/negated groups, dangling references, search syntax and size parsing, JSON round-trips including camelCase node reference fields, persistence sanitization, settings serialization and preference resolution, KDE/GTK theme detection and locale fallback, `/proc` stat parsing, CPU delta math, disk filtering, classification examples and meminfo parsing.
 
 ### Debug demo hooks
 
@@ -304,11 +335,12 @@ Debug builds (`debug_assertions`) support `TUXLENS_DEMO` to open a specific UI s
 | `rule-library` | Add two in-memory sample rules and open the rule library |
 | `edit-rule` | Add the sample rules and open the editor for “Firefox 家族” |
 | `new-rule` | Add the sample rules and open a blank rule editor |
+| `settings` | Open the standalone settings dialog |
 | `select` | Select the best-matching running process after the first snapshot (see below) |
 
-`select` pairs with `TUXLENS_SELECT=<substring>` (default `firefox`) to choose the non-kernel process with the largest RSS whose name contains the substring, and with `TUXLENS_DEMO_SCROLL=<pixels>` to scroll the detail panel for screenshots. Demo data is never saved automatically; saving from a demo editor would persist it, so use a temporary `XDG_CONFIG_HOME` when experimenting.
+`select` pairs with `TUXLENS_SELECT=<substring>` (default `firefox`) to choose the non-kernel process with the largest RSS whose name contains the substring, and with `TUXLENS_DEMO_SCROLL=<pixels>` to scroll the detail panel for screenshots. Combined with `TUXLENS_DEMO=...`, debug builds also accept `TUXLENS_DEMO_SWITCH=en-light|en-dark|zh-light|zh-dark`, which calls the settings controller after 1.5 s while the selected demo state (for example an open picker or the settings dialog) stays on screen, validating live theme/language switching and the picker rebuild. Demo data is never saved automatically; saving from a demo editor would persist it, so use a temporary `XDG_CONFIG_HOME` when experimenting. (`TUXLENS_DEMO_SWITCH` does persist the simulated preferences to `settings.json`.)
 
-The screenshots in `docs/` were produced with these hooks on KDE Wayland at 175% scaling, cropped to the application window. Because the UI is currently Chinese-only, the screenshots show Chinese labels in both language versions of the manual.
+The screenshots in `docs/` were produced with these hooks on KDE Wayland. `main.png`, `overview.png`, `editor.png` and `rules.png` show the dark theme in Chinese; `settings.png` and `main-en-light.png` show the English UI with the light theme and were captured as active windows. Both language versions of the manual share the same screenshots.
 
 ## Design decisions and limitations
 
@@ -318,7 +350,9 @@ The screenshots in `docs/` were produced with these hooks on KDE Wayland at 175%
 - **Why heuristic process kinds?** Linux has no universal “GUI app” flag. systemd cgroup scopes and controlling terminals provide a useful cross-desktop signal. The kind is deliberately just a rule value, so users can override it with direct rules.
 - **Why are dangling references vacuous?** Treating a missing group reference as an explicit condition would let `NOT (deleted group)` match every process after a deletion. Making missing references vacuous keeps deletions predictable and surfaces invalid nodes in summaries as “已失效的分组引用”.
 - **Why no composite user rules in the UI?** The data model supports `SavedRuleContent::Condition` (used by built-in categories), and group references already provide reusable boolean trees without a second nesting mechanism. A future UI could expose composite user rules without changing the schema.
-- **UI language** — the application is Simplified Chinese only for now; documentation is maintained in English and Chinese. There is no i18n layer in the app yet.
+- **Why globals for theme and language?** Every view already rebuilds its element tree per frame from `theme::*()` getters and `i18n::tr` calls. A pair of process-wide atomics (active palette + active language) avoids threading a context object through hundreds of existing helpers and closures; a theme or language change simply swaps the atomics and notifies windows. The settings dialog previews both palettes through `theme::preview_palette` without changing the active one.
+- **Why a separate window instead of another modal?** The main window already layers modals, pickers and toasts; a real second GPUI window (`WindowKind::Dialog`, same `app_id = tuxlens` as the main window) keeps settings independent, lets the user see the main window recolor and retranslate live behind it, and is tracked by `TuxLensApp::settings_window` so the header button refocuses an existing dialog.
+- **UI language** — Simplified Chinese and English are first-class UI languages; unsupported system locales fall back to English. Built-in content switches live, while user-entered names stay as typed. Adding a language means extending `i18n::Language` and supplying a branch in `tr`/`tf!`; the current two-language helper keeps call sites compact.
 
 ## License
 

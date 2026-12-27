@@ -4,13 +4,17 @@
 
 This is the complete user guide for TuxLens: what every screen does, how to build custom groups, how the rule library works, and how to query processes.
 
-> **UI language note:** the application UI is currently **Simplified Chinese only**. The documentation is maintained in English and Chinese; menu names in this guide show the Chinese label with an English gloss, e.g. **自定义分组 (Custom Groups)**. Localizing the application itself is intentionally out of scope for now.
+> **Languages and themes:** the application UI is available in **Simplified Chinese and English**, and in **System / Dark / Light** appearance. Pick either option — or follow the desktop — in the standalone [Settings dialog](#91-settings-dialog). This guide uses English labels for the English UI with Chinese originals where helpful, e.g. **自定义分组 (Custom Groups)**.
 
 ## Screenshots
 
-| Group overview | Group editor | Rule library |
+| Settings dialog | English · light theme | Group overview |
 | --- | --- | --- |
-| ![Group overview](overview.png) | ![Group editor](editor.png) | ![Rule library](rules.png) |
+| ![Settings dialog](settings.png) | ![English light theme](main-en-light.png) | ![Group overview](overview.png) |
+
+| Group editor | Rule library |
+| --- | --- |
+| ![Group editor](editor.png) | ![Rule library](rules.png) |
 
 > Screenshots are captured from debug builds with demo data (`TUXLENS_DEMO=...`, see [Internals § Development & screenshots](internals.md#development--screenshots)). Release builds do not contain these hooks and never write demo data automatically.
 
@@ -25,7 +29,8 @@ This is the complete user guide for TuxLens: what every screen does, how to buil
 | **Rule library** | 17 read-only built-in rules plus user-defined named rules; referenced rules update every group at once |
 | **Built-in categories** | System Core, Desktop Apps, User Services, Other Processes — evaluated by the same group engine |
 | **Group overview** | Per-category and per-group process counts, CPU / memory totals, condition summary, top processes, one-click jump into the filtered list |
-| **Persistence** | Groups and the rule library live in `~/.config/tuxlens/groups.json` |
+| **Settings** | Standalone dialog for **System / Dark / Light** theme and **System / 简体中文 / English** language; applies live to every open window |
+| **Persistence** | Groups and the rule library live in `~/.config/tuxlens/groups.json`; appearance and language live in `~/.config/tuxlens/settings.json` |
 
 ## 1. System overview strip
 
@@ -250,7 +255,7 @@ All direct rules, user rules and built-in leaves use one of these kinds. JSON id
 
 Empty values on value-requiring rules are treated as vacuous and ignored inside condition groups.
 
-## 9. Sidebar, header and keyboard shortcuts
+## 9. Sidebar, header, settings and keyboard shortcuts
 
 | Location | Action |
 | --- | --- |
@@ -263,23 +268,44 @@ Empty values on value-requiring rules are treated as vacuous and ignored inside 
 | Header **列表 / 分组 (List / Groups)** | Switch between the process table and the group overview |
 | Header pause button | Freeze / resume live UI updates |
 | Header refresh button | Request an immediate sample |
+| Header settings button (sliders) | Open the standalone settings dialog, or bring it to the front if already open |
 | Table header | Click to sort, click again to reverse |
 | Process row | Select and show details |
 | Detail panel **×** / toolbar **详情 (Details)** | Close or reopen the detail panel |
 | Group editor | **取消 / 创建分组 / 保存修改**; click the icon button to pick an icon; top-right type switch toggles dynamic/static |
 | Rule library | **＋ 新建规则**; pencil/trash on user rules |
 | Option picker | Click an option, type in the filter box, or press `Esc` / the **×** button |
-| Keyboard | `Ctrl+F` focus search; `Ctrl+N` new group; `Esc` close picker / modal, or clear search; `Enter` saves from group name and rule editor inputs; inputs support standard `Ctrl+A/C/V/X`, arrow keys, Home/End and Backspace/Delete |
+| Keyboard | `Ctrl+F` focus search; `Ctrl+N` new group; `Ctrl+,` open settings; `Esc` close picker / modal, or clear search; `Enter` saves from group name and rule editor inputs; inputs support standard `Ctrl+A/C/V/X`, arrow keys, Home/End and Backspace/Delete |
 
 When an option picker is open, the editor behind it is kept in memory but temporarily hidden; choosing an option or closing the picker returns to the editor with the previous state intact.
+
+### 9.1 Settings dialog
+
+Open **Settings** from the sliders button at the right end of the header or with `Ctrl+,`. It is a separate, non-resizable dialog window that remembers its handle: clicking the header button again brings the existing dialog to the front instead of opening a second copy. Close it with **Done**, the top-right **×**, the window close button or `Esc`.
+
+| Section | Choices | Behavior |
+| --- | --- | --- |
+| **Appearance** | **System**, **Dark**, **Light** | Applies immediately to every open window, including the settings dialog itself and the main window behind it. Each card previews the actual palette. **System** shows the currently detected desktop appearance in its description. |
+| **Language** | **System**, **简体中文**, **English** | Applies immediately to every window, including window titles, built-in rule names and descriptions, built-in categories, condition summaries, validation errors, toasts and placeholders. The System card shows the currently resolved system language. |
+
+Details:
+
+- **Following the system.** With **System** selected, TuxLens re-checks the desktop every ~1.8 seconds:
+  - KDE/Plasma reads `$XDG_CONFIG_HOME/kdeglobals` (falling back to `~/.config/kdeglobals`), using the luminance of `[Colors:Window] BackgroundNormal` (or the `[General] ColorScheme` name).
+  - Other desktops check `GTK_THEME`, GTK 3/4 `settings.ini` (`gtk-application-prefer-dark-theme`, `gtk-theme-name`), GNOME `GSettings` (`color-scheme`, then `gtk-theme`), KDE config as fallback, and `COLORFGBG`. If nothing can be detected, the original dark look is used.
+  - The system language comes from `LC_ALL`, `LC_MESSAGES`, `LANG` and the `LANGUAGE` priority list; unsupported locales fall back to English. If no locale variables are present, `plasma-localerc`, `/etc/locale.conf` and `/etc/default/locale` are consulted.
+- **Live language switching.** Static labels, formatted messages, summaries and built-in rules are re-evaluated on the next frame. If an editor, rule editor or option picker is open in the main window, its text and placeholders switch too; an open picker is rebuilt in place and keeps its filter text. Text typed into fields is never translated.
+- **Your data is not translated.** Names of custom groups, user rules and static members stay exactly as entered. Starter groups are created in the UI language active when the groups file is first created.
+- **Saving.** Every change is written immediately to `$XDG_CONFIG_HOME/tuxlens/settings.json` (atomic temp-file + rename). A failed save is shown inline in the settings dialog while the in-memory change still applies. A corrupt settings file is ignored with a log message and defaults are used. See [Internals § Settings](internals.md#settings-file) for the JSON schema.
 
 ## 10. Persistence
 
 - State file: `$XDG_CONFIG_HOME/tuxlens/groups.json`, falling back to `~/.config/tuxlens/groups.json`.
+- Preferences file: `$XDG_CONFIG_HOME/tuxlens/settings.json` (theme and language preferences, separate from user groups/rules). Missing fields default to `system`.
 - First launch (no file) loads four editable starter groups: **资源大户 (Resource Hogs)** — CPU ≥ 5% OR memory ≥ 512 MB; **终端与命令行 (Terminals & CLI)** — has a TTY OR kind = other; **浏览器 (Browsers)** — name contains firefox / chrome / chromium / brave / vivaldi / opera / zen; **容器与虚拟化 (Containers & Virtualization)** — container process OR cgroup contains libvirt OR name contains qemu. They are written to disk on the first save.
 - Saves are atomic (write temp file, then rename).
-- Built-in rules are compiled in and never stored. On load, duplicate group/rule IDs and user rules that try to shadow built-in IDs are discarded.
-- A corrupt JSON file is left untouched and reported in the log; TuxLens starts with empty groups and rules in memory.
+- Built-in rules are compiled in and never stored. On load, duplicate group/rule IDs and user rules that try to shadow built-in IDs are discarded. Built-in rule names, descriptions and category labels are generated in the active UI language.
+- A corrupt `groups.json` is left untouched and reported in the log; TuxLens starts with empty groups and rules in memory. A corrupt `settings.json` falls back to default preferences (System theme, System language).
 - The JSON schema, evaluation semantics and manual-editing examples are in [Internals](internals.md#data-model--json-schema).
 
 ## 11. Known limitations
@@ -289,7 +315,8 @@ When an option picker is open, the editor behind it is kept in memory but tempor
 - CPU percentages use one core = 100% (unlike default `top`, which normalizes across all cores); memory uses RSS in the list and adds PSS in the detail panel.
 - Network and disk rates are deltas between samples: the first sample is zero, then updates once per second.
 - Classification is a cgroup/terminal heuristic, not a security boundary. Use custom rules when you need exact definitions.
-- The UI is Chinese-only for now; documentation is bilingual.
+- The UI supports Simplified Chinese and English only; other system locales fall back to English. Built-in content is translated, but user-entered names (groups, rules, members) are shown as typed.
+- Desktop theme/locale detection is heuristic; explicit Dark/Light or 简体中文/English choices always take precedence over System detection.
 
 ---
 

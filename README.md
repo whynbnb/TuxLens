@@ -8,7 +8,7 @@
 
 ![TuxLens main window](docs/main.png)
 
-> The application UI is currently **Simplified Chinese only**. Documentation is maintained in English and Chinese. See [Documentation](#documentation) for the full manual.
+> **Settings are built in.** Open the standalone settings dialog from the header (sliders icon) or with `Ctrl+,` to switch the **theme** (System / Dark / Light) and **UI language** (System / 简体中文 / English). Changes apply live to every open window and persist in `~/.config/tuxlens/settings.json`. See [Documentation](#documentation) for the full manual.
 
 ## Highlights
 
@@ -18,9 +18,10 @@
 - **Custom groups** — dynamic `AND / OR / NOT` condition trees (up to 4 nested levels in the editor), 19 Linux-native rule kinds, read-only built-in rules plus reusable custom rules, group references with cycle protection, static members by executable identity, include-descendants with hard exclusions, and live previews.
 - **Rule library** — 17 built-in rules and user-defined named rules; edit a rule once and every group that references it updates immediately.
 - **Built-in categories** — System Core, Desktop Apps, User Services, Other Processes, evaluated by the same group engine used for custom groups.
+- **Settings & localization** — a standalone settings dialog with **System / Dark / Light** appearance (including a complete light palette), **System / 简体中文 / English** UI language, live switching across every open window, KDE / GTK / GNOME theme and locale detection, and persisted preferences.
 - **Group overview** — counts, CPU / memory totals, condition summaries and top processes for every category and custom group.
 - **Add from details** — add a selected process to an existing group or create a new group prefilled for it.
-- **Persistence** — groups and rules are stored atomically in `~/.config/tuxlens/groups.json`; four editable starter groups are loaded on first launch.
+- **Persistence** — groups and rules are stored atomically in `~/.config/tuxlens/groups.json`, preferences in `~/.config/tuxlens/settings.json`; four editable starter groups are loaded on first launch in the active UI language.
 - **Linux desktop integration** — Wayland / X11 window, app icon, `.desktop` entry and a per-user install script.
 
 ## Custom grouping in 30 seconds
@@ -46,7 +47,7 @@ Requirements: Linux (Wayland or X11), Rust with edition 2024 support (1.85+; dev
 # Run from source
 cargo run
 
-# Unit tests (grouping engine, evaluator, search, /proc parsers, persistence)
+# Unit tests (grouping engine, evaluator, search, /proc parsers, settings detection, persistence)
 cargo test
 
 # Optimized build
@@ -68,11 +69,11 @@ The README gives the overview; the complete manual lives in `docs/` in both Engl
 | **Features & Usage** | [docs/features.md](docs/features.md) | [docs/features.zh-CN.md](docs/features.zh-CN.md) | Every screen, building dynamic / static groups, rule library, search syntax, built-in rule & rule-kind reference, shortcuts, persistence, limitations |
 | **Internals & Extending** | [docs/internals.md](docs/internals.md) | [docs/internals.zh-CN.md](docs/internals.zh-CN.md) | Architecture and data flow, `/proc` data sources, JSON schema, evaluation semantics, extending rule kinds and built-in rules, debug screenshot hooks |
 
-More screenshots: [group overview](docs/overview.png) · [group editor](docs/editor.png) · [rule library](docs/rules.png). They are captured from debug builds with demo data; see [Internals § Development & screenshots](docs/internals.md#development--screenshots).
+More screenshots: [settings dialog](docs/settings.png) · [English light theme](docs/main-en-light.png) · [group overview](docs/overview.png) · [group editor](docs/editor.png) · [rule library](docs/rules.png). They are captured from debug builds with demo data; see [Internals § Development & screenshots](docs/internals.md#development--screenshots).
 
 ## Notes
 
-- The application UI is currently Simplified Chinese only; documentation is bilingual. App localization is not planned for now.
+- The application UI ships in **Simplified Chinese and English**; pick either one or follow the system locale in Settings. Custom group, rule and static-member names are user data and are never rewritten by a language switch. Documentation is maintained in both languages.
 - TuxLens is a read-only viewer: it never kills, signals or reniced processes.
 - Process classification is a cgroup/terminal heuristic, not a security boundary. Refine it with custom rules where needed.
 - See [Features § Known limitations](docs/features.md#11-known-limitations) for permission and measurement caveats.

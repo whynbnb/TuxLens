@@ -10,17 +10,22 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement,
-    IntoElement, KeyBinding, KeyDownEvent, ParentElement, Render, ScrollHandle, SharedString,
-    Stateful, Styled, Task, UniformListScrollHandle, Window, div, prelude::*, px, rgba,
-    uniform_list,
+    AnyElement, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla,
+    InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, ParentElement, Render, ScrollHandle,
+    SharedString, Stateful, Styled, Subscription, Task, TitlebarOptions, UniformListScrollHandle,
+    Window, WindowBounds, WindowHandle, WindowKind, WindowOptions, div, point, prelude::*, px,
+    rgba, size, uniform_list,
 };
 use uuid::Uuid;
 
+use crate::i18n::{self, Language};
 use crate::model::*;
+use crate::settings::SettingsController;
+use crate::settings_window::SettingsWindow;
 use crate::store;
 use crate::system::{self, Collector};
 use crate::text_input::*;
+use crate::tf;
 use crate::theme;
 use crate::widgets::*;
 
@@ -138,7 +143,7 @@ impl GroupEditorState {
         ProcessGroup {
             id: self.draft_id,
             name: if name.is_empty() {
-                "未命名分组".into()
+                i18n::tr("未命名分组", "Untitled Group").into()
             } else {
                 name.to_string()
             },
@@ -291,6 +296,10 @@ pub struct TuxLensApp {
     modal: Modal,
     picker: Option<PickerState>,
     toast: Option<Toast>,
+    settings: Entity<SettingsController>,
+    settings_window: Option<WindowHandle<SettingsWindow>>,
+    ui_language: Language,
+    language_dirty: bool,
     detail_pid: Arc<Mutex<Option<u32>>>,
     wake_tx: Sender<()>,
     root_focus: FocusHandle,
@@ -303,10 +312,11 @@ pub struct TuxLensApp {
     #[cfg(debug_assertions)]
     debug_env_applied: bool,
     _task: Task<()>,
+    _settings_sub: Subscription,
 }
 
 impl TuxLensApp {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(settings: Entity<SettingsController>, cx: &mut Context<Self>) -> Self {
         let (groups, saved_rules) = store::load_state();
         let detail_pid = Arc::new(Mutex::new(None));
         let (snap_tx, snap_rx) = mpsc::channel::<SystemSnapshot>();
@@ -319,7 +329,7 @@ impl TuxLensApp {
 
         let search_input = build_text_input(
             cx,
-            "搜索进程，或 cpu>5 mem>500MB",
+            i18n::tr("搜索进程，或 cpu>5 mem>500MB", "Search, or cpu>5 mem>500MB"),
             "",
             InputBinding::Search,
             InputSubmit::Search,
@@ -327,6 +337,18 @@ impl TuxLensApp {
 
         let task = spawn_snapshot_poller(cx, snap_rx);
         let root_focus = cx.focus_handle();
+        let settings_sub = cx.observe(&settings, |this, _, cx| {
+            // The controller has already updated the runtime language/theme
+            // globals. If the language changed, defer text-field placeholder
+            // and picker updates to the next render, where a Window is
+            // available. A theme-only change just repaints.
+            if i18n::language() != this.ui_language {
+                this.language_dirty = true;
+                this.search_error = None;
+            }
+            this.rebuild_view();
+            cx.notify();
+        });
 
         let mut app = Self {
             snapshot: SystemSnapshot::empty(),
@@ -351,6 +373,10 @@ impl TuxLensApp {
             modal: Modal::None,
             picker: None,
             toast: None,
+            settings,
+            settings_window: None,
+            ui_language: i18n::language(),
+            language_dirty: false,
             detail_pid,
             wake_tx,
             root_focus,
@@ -363,14 +389,16 @@ impl TuxLensApp {
             #[cfg(debug_assertions)]
             debug_env_applied: false,
             _task: task,
+            _settings_sub: settings_sub,
         };
         app.rebuild_view();
         app
     }
 
     /// Debug-build-only hooks used to capture documentation screenshots:
-    /// `TUXLENS_DEMO=overview|edit-group|new-group|rule-library|edit-rule|new-rule|select`.
-    /// Release builds compile this out.
+    /// `TUXLENS_DEMO=overview|edit-group|picker|new-group|new-static|delete|rule-library|edit-rule|new-rule|settings|select`.
+    /// `TUXLENS_DEMO_SWITCH=en-light|en-dark|zh-light|zh-dark` simulates a
+    /// settings change while a demo state is open. Release builds compile this out.
     #[cfg(debug_assertions)]
     fn apply_debug_env(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(demo) = std::env::var("TUXLENS_DEMO") else {
@@ -384,11 +412,13 @@ impl TuxLensApp {
             "edit-group" | "rule-library" | "edit-rule" | "picker"
         ) {
             let firefox = SavedRule::user_rule(
-                "Firefox 家族",
+                i18n::tr("Firefox 家族", "Firefox Family"),
                 GroupRule::new(RuleKind::NamePattern, "*firefox*"),
             );
-            let heavy =
-                SavedRule::user_rule("大内存进程", GroupRule::new(RuleKind::MemAtLeastMb, "500"));
+            let heavy = SavedRule::user_rule(
+                i18n::tr("大内存进程", "Large Memory Apps"),
+                GroupRule::new(RuleKind::MemAtLeastMb, "500"),
+            );
             let id = firefox.id;
             self.saved_rules.push(firefox);
             self.saved_rules.push(heavy);
@@ -398,7 +428,7 @@ impl TuxLensApp {
         };
 
         let demo_group_id = if matches!(demo.as_str(), "edit-group" | "picker") {
-            let mut group = ProcessGroup::new_dynamic("桌面重负载");
+            let mut group = ProcessGroup::new_dynamic(i18n::tr("桌面重负载", "Heavy Desktop"));
             group.icon = "code".into();
             let mut not_kwin = ConditionNode::simple_rule(RuleKind::NameContains, "kwin");
             not_kwin.negated = true;
@@ -463,6 +493,7 @@ impl TuxLensApp {
                     self.open_confirm_delete_group(id, window, cx);
                 }
             }
+            "settings" => self.open_settings_window(window, cx),
             "rule-library" => self.open_rule_library(window, cx),
             "edit-rule" => {
                 if let Some(id) = rule_id {
@@ -475,6 +506,42 @@ impl TuxLensApp {
                     Some(std::env::var("TUXLENS_SELECT").unwrap_or_else(|_| "firefox".into()));
             }
             _ => {}
+        }
+
+        // Debug-only: simulate changing preferences from the settings dialog
+        // while another UI state is open, to validate live theme/language
+        // switching and picker rebuilding in screenshots.
+        // `TUXLENS_DEMO_SWITCH=en-light|en-dark|zh-light|zh-dark`.
+        if let Ok(target) = std::env::var("TUXLENS_DEMO_SWITCH") {
+            let settings = self.settings.clone();
+            cx.spawn(async move |_this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1500))
+                    .await;
+                let _ = settings.update(cx, |controller, cx| {
+                    let (language, theme) = match target.as_str() {
+                        "en-dark" => (
+                            crate::settings::LanguagePreference::English,
+                            crate::settings::ThemePreference::Dark,
+                        ),
+                        "zh-light" => (
+                            crate::settings::LanguagePreference::Chinese,
+                            crate::settings::ThemePreference::Light,
+                        ),
+                        "zh-dark" => (
+                            crate::settings::LanguagePreference::Chinese,
+                            crate::settings::ThemePreference::Dark,
+                        ),
+                        _ => (
+                            crate::settings::LanguagePreference::English,
+                            crate::settings::ThemePreference::Light,
+                        ),
+                    };
+                    controller.set_language(language, cx);
+                    controller.set_theme(theme, cx);
+                });
+            })
+            .detach();
         }
         cx.notify();
     }
@@ -783,7 +850,7 @@ impl TuxLensApp {
         if need_candidate_input {
             let input = build_text_input(
                 cx,
-                "搜索进程名称或路径…",
+                i18n::tr("搜索进程名称或路径…", "Search process name or path…"),
                 "",
                 InputBinding::EditorCandidateSearch,
                 InputSubmit::None,
@@ -795,7 +862,7 @@ impl TuxLensApp {
         for (node_id, initial) in needed_values {
             let input = build_text_input(
                 cx,
-                "填写匹配值…",
+                i18n::tr("填写匹配值…", "Enter a match value…"),
                 initial,
                 InputBinding::EditorRuleValue(node_id),
                 InputSubmit::None,
@@ -885,10 +952,19 @@ impl TuxLensApp {
     fn toggle_pause(&mut self, cx: &mut Context<Self>) {
         self.paused = !self.paused;
         if self.paused {
-            self.show_toast("已暂停刷新，当前数据已冻结", theme::warning());
+            self.show_toast(
+                i18n::tr(
+                    "已暂停刷新，当前数据已冻结",
+                    "Refresh paused — the current data is frozen",
+                ),
+                theme::warning(),
+            );
         } else {
             let _ = self.wake_tx.send(());
-            self.show_toast("已恢复实时刷新", theme::accent());
+            self.show_toast(
+                i18n::tr("已恢复实时刷新", "Live refresh resumed"),
+                theme::accent(),
+            );
         }
         cx.notify();
     }
@@ -896,13 +972,77 @@ impl TuxLensApp {
     fn manual_refresh(&mut self, cx: &mut Context<Self>) {
         let _ = self.wake_tx.send(());
         if self.paused {
-            self.show_toast("当前已暂停，点击继续后再刷新", theme::warning());
+            self.show_toast(
+                i18n::tr(
+                    "当前已暂停，点击继续后再刷新",
+                    "Currently paused — resume before refreshing",
+                ),
+                theme::warning(),
+            );
         }
         cx.notify();
     }
 
     fn modal_is_none(&self) -> bool {
         matches!(self.modal, Modal::None)
+    }
+
+    /// Open the standalone settings dialog, or bring the existing one to the
+    /// front if it is still open.
+    pub(super) fn open_settings_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = self.settings_window {
+            if handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+            {
+                return;
+            }
+            self.settings_window = None;
+        }
+
+        let controller = self.settings.clone();
+        let parent = window.bounds();
+        let dialog_width = 650.0f32;
+        let dialog_height = 700.0f32;
+        let left =
+            parent.origin.x + px(((parent.size.width.as_f32() - dialog_width) / 2.0).max(24.0));
+        let top =
+            parent.origin.y + px(((parent.size.height.as_f32() - dialog_height) / 2.0).max(24.0));
+        let bounds = Bounds::new(point(left, top), size(px(dialog_width), px(dialog_height)));
+
+        let opening = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(i18n::tr("设置 — TuxLens", "Settings — TuxLens").into()),
+                    ..Default::default()
+                }),
+                kind: WindowKind::Dialog,
+                is_resizable: false,
+                is_minimizable: false,
+                app_id: Some("tuxlens".into()),
+                focus: true,
+                icon: crate::window_icon(),
+                window_min_size: Some(size(px(600.), px(640.))),
+                ..Default::default()
+            },
+            move |window, cx| {
+                window.set_window_title(i18n::tr("设置 — TuxLens", "Settings — TuxLens"));
+                let view = cx.new(|cx| SettingsWindow::new(controller.clone(), cx));
+                window.focus(&view.read(cx).focus_handle(cx), cx);
+                view
+            },
+        );
+
+        let this = cx.entity().downgrade();
+        cx.spawn(async move |_this, cx| {
+            if let Ok(handle) = opening.await {
+                let _ = this.update(cx, |this, _| {
+                    this.settings_window = Some(handle);
+                });
+            }
+        })
+        .detach();
     }
 
     fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -935,6 +1075,15 @@ impl TuxLensApp {
             cx.stop_propagation();
             return;
         }
+        if control
+            && self.modal_is_none()
+            && self.picker.is_none()
+            && (key == "," || key == "comma")
+        {
+            self.open_settings_window(window, cx);
+            cx.stop_propagation();
+            return;
+        }
 
         if key != "escape" {
             return;
@@ -962,44 +1111,54 @@ impl TuxLensApp {
 
     fn header_title(&self) -> String {
         match &self.selection {
-            Selection::All => "全部进程".into(),
+            Selection::All => i18n::tr("全部进程", "All Processes").into(),
             Selection::Category(category) => category.label().into(),
             Selection::Group(id) => self
                 .groups
                 .iter()
                 .find(|g| g.id == *id)
                 .map(|g| g.name.clone())
-                .unwrap_or_else(|| "自定义分组".into()),
+                .unwrap_or_else(|| i18n::tr("自定义分组", "Custom Group").into()),
         }
     }
 
     fn header_subtitle(&self) -> String {
         match &self.selection {
-            Selection::All => format!(
-                "{} · {} 个进程 · 采样自 /proc",
-                if self.snapshot.hostname.is_empty() {
+            Selection::All => {
+                let host = if self.snapshot.hostname.is_empty() {
                     "Linux"
                 } else {
                     &self.snapshot.hostname
-                },
-                self.snapshot.processes.len()
-            ),
-            Selection::Category(category) => {
-                format!(
-                    "内置分类 · {} · 与规则库共用同一套判定逻辑",
-                    category.label()
-                )
+                };
+                if i18n::is_zh() {
+                    format!(
+                        "{host} · {} · 采样自 /proc",
+                        process_count(self.snapshot.processes.len())
+                    )
+                } else {
+                    format!(
+                        "{host} · {} · /proc",
+                        process_count(self.snapshot.processes.len())
+                    )
+                }
             }
+            Selection::Category(category) => tf!(
+                "内置分类 · {} · 与规则库共用同一套判定逻辑",
+                "Built-in category · {} · uses the same evaluator as the rule library",
+                category.label()
+            ),
             Selection::Group(id) => {
                 if let Some(group) = self.groups.iter().find(|g| g.id == *id) {
-                    format!(
-                        "自定义分组 · {} · {}",
-                        if group.is_dynamic {
-                            "动态规则"
-                        } else {
-                            "静态成员"
-                        },
-                        truncate_chars(&describe_group(group, &self.saved_rules, &self.groups), 46)
+                    let kind = if group.is_dynamic {
+                        i18n::tr("动态规则", "Dynamic rules")
+                    } else {
+                        i18n::tr("静态成员", "Static members")
+                    };
+                    let summary =
+                        truncate_chars(&describe_group(group, &self.saved_rules, &self.groups), 46);
+                    tf!(
+                        "自定义分组 · {kind} · {summary}",
+                        "Custom group · {kind} · {summary}"
                     )
                 } else {
                     String::new()
@@ -1070,7 +1229,7 @@ impl TuxLensApp {
                     } else {
                         theme::text_dim()
                     })
-                    .child("全部进程"),
+                    .child(i18n::tr("全部进程", "All Processes")),
             )
             .child(
                 div()
@@ -1088,7 +1247,7 @@ impl TuxLensApp {
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(section_caption("总览"))
+                .child(section_caption(i18n::tr("总览", "Overview")))
                 .child(all_row),
         );
 
@@ -1145,7 +1304,7 @@ impl TuxLensApp {
                 .flex()
                 .flex_col()
                 .gap(px(4.))
-                .child(section_caption("内置分类"))
+                .child(section_caption(i18n::tr("内置分类", "Built-in Categories")))
                 .child(category_rows),
         );
 
@@ -1159,7 +1318,10 @@ impl TuxLensApp {
                     .text_size(px(11.5))
                     .line_height(px(18.))
                     .text_color(theme::text_muted())
-                    .child("还没有分组。点击下方按钮，用条件树或静态成员创建一个分类。"),
+                    .child(i18n::tr(
+                        "还没有分组。点击下方按钮，用条件树或静态成员创建一个分类。",
+                        "No groups yet. Use the button below to build one from a condition tree or static members.",
+                    )),
             );
         }
         for group in &self.groups {
@@ -1280,13 +1442,13 @@ impl TuxLensApp {
             })
             .on_click(cx.listener(|this, _, window, cx| this.open_group_editor(None, window, cx)))
             .child(icon("plus", 14., theme::accent()))
-            .child("新建分组");
+            .child(i18n::tr("新建分组", "New Group"));
 
         let groups_header = div()
             .flex()
             .items_center()
             .justify_between()
-            .child(section_caption("自定义分组"))
+            .child(section_caption(i18n::tr("自定义分组", "Custom Groups")))
             .child(
                 div()
                     .id("sidebar-add-group-icon")
@@ -1344,14 +1506,15 @@ impl TuxLensApp {
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::text())
-                                    .child("规则库"),
+                                    .child(i18n::tr("规则库", "Rule Library")),
                             )
                             .child(
                                 div()
                                     .text_size(px(10.5))
                                     .text_color(theme::text_muted())
-                                    .child(format!(
+                                    .child(tf!(
                                         "{} 条内置 · {} 条自定义",
+                                        "{} built-in · {} custom",
                                         builtin_rules().len(),
                                         custom_rule_count
                                     )),
@@ -1364,7 +1527,10 @@ impl TuxLensApp {
                     .text_size(px(10.5))
                     .line_height(px(16.))
                     .text_color(theme::text_muted())
-                    .child("保存常用规则，在任意分组中引用；修改一次，所有引用同步生效。"),
+                    .child(i18n::tr(
+                        "保存常用规则，在任意分组中引用；修改一次，所有引用同步生效。",
+                        "Save reusable rules and reference them in any group; edit once and every reference updates.",
+                    )),
             );
         body = body.child(rule_card);
 
@@ -1393,9 +1559,9 @@ impl TuxLensApp {
                             .text_size(px(11.5))
                             .text_color(theme::text_dim())
                             .child(if self.paused {
-                                "已暂停 · 数据已冻结"
+                                i18n::tr("已暂停 · 数据已冻结", "Paused · frozen")
                             } else {
-                                "实时采样 · 每秒刷新"
+                                i18n::tr("实时采样 · 每秒刷新", "Live · 1s refresh")
                             }),
                     )
                     .child(div().flex_1())
@@ -1404,8 +1570,9 @@ impl TuxLensApp {
                             .font_family(theme::FONT_MONO)
                             .text_size(px(10.))
                             .text_color(theme::text_faint())
-                            .child(format!(
+                            .child(tf!(
                                 "已运行 {}",
+                                "Up {}",
                                 format_duration(self.snapshot.uptime_secs)
                             )),
                     ),
@@ -1443,7 +1610,7 @@ impl TuxLensApp {
                             .h(px(36.))
                             .rounded(px(11.))
                             .bg(gradient_bg(theme::accent(), theme::blue()))
-                            .child(icon("tuxlens", 23., theme::bg())),
+                            .child(icon("tuxlens", 23., theme::on_accent())),
                     )
                     .child(
                         div()
@@ -1460,7 +1627,7 @@ impl TuxLensApp {
                                 div()
                                     .text_size(px(10.5))
                                     .text_color(theme::text_muted())
-                                    .child("Linux 资源洞察"),
+                                    .child(i18n::tr("Linux 资源洞察", "Linux Resource Insight")),
                             ),
                     ),
             )
@@ -1472,12 +1639,13 @@ impl TuxLensApp {
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let (title, subtitle) = if self.view == MainView::Overview {
             (
-                "分组总览".to_string(),
-                format!(
+                i18n::tr("分组总览", "Group Overview").to_string(),
+                tf!(
                     "内置分类与自定义分组的实时汇总 · {} 个内置分类 · {} 个自定义分组 · {} 个进程",
+                    "Live summary of built-in categories and custom groups · {} built-in · {} custom · {}",
                     ProcessCategory::ALL.len(),
                     self.groups.len(),
-                    self.snapshot.processes.len()
+                    process_count(self.snapshot.processes.len())
                 ),
             )
         } else {
@@ -1643,8 +1811,16 @@ impl TuxLensApp {
             .bg(theme::surface())
             .border_1()
             .border_color(theme::border())
-            .child(view_button(MainView::List, "列表", "list"))
-            .child(view_button(MainView::Overview, "分组", "layers"));
+            .child(view_button(
+                MainView::List,
+                i18n::tr("列表", "List"),
+                "list",
+            ))
+            .child(view_button(
+                MainView::Overview,
+                i18n::tr("分组", "Groups"),
+                "layers",
+            ));
 
         // Action buttons.
         let icon_action =
@@ -1680,6 +1856,8 @@ impl TuxLensApp {
         .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx)));
         let refresh_button = icon_action("manual-refresh", "refresh", theme::text_dim())
             .on_click(cx.listener(|this, _, _, cx| this.manual_refresh(cx)));
+        let settings_button = icon_action("open-settings", "sliders", theme::text_dim())
+            .on_click(cx.listener(|this, _, window, cx| this.open_settings_window(window, cx)));
 
         div()
             .flex()
@@ -1702,7 +1880,8 @@ impl TuxLensApp {
                     .child(search_box)
                     .child(view_switch)
                     .child(pause_button)
-                    .child(refresh_button),
+                    .child(refresh_button)
+                    .child(settings_button),
             )
             .into_any_element()
     }
@@ -1724,9 +1903,12 @@ impl TuxLensApp {
             "CPU",
             theme::cpu(),
             &cpu_value,
-            &format!(
+            &tf!(
                 "{} 线程 · 用户 {:.0}% · 系统 {:.0}%",
-                snap.cpu_count, snap.cpu_user, snap.cpu_system
+                "{} threads · user {:.0}% · sys {:.0}%",
+                snap.cpu_count,
+                snap.cpu_user,
+                snap.cpu_system
             ),
             cpu_chip_color,
             div()
@@ -1767,7 +1949,7 @@ impl TuxLensApp {
         let remaining = (1.0 - used_ratio - cache_ratio).max(0.0);
         let mem_card = metric_card(
             "memory",
-            "内存",
+            i18n::tr("内存", "Memory"),
             theme::mem(),
             &format!("{:.1}%", mem_pct),
             &format!(
@@ -1811,7 +1993,7 @@ impl TuxLensApp {
                                 .items_center()
                                 .gap(px(4.))
                                 .child(dot(mem_color, 5.))
-                                .child(format!("已用 {}", format_bytes(snap.mem_used))),
+                                .child(tf!("已用 {}", "Used {}", format_bytes(snap.mem_used))),
                         )
                         .child(
                             div()
@@ -1819,7 +2001,7 @@ impl TuxLensApp {
                                 .items_center()
                                 .gap(px(4.))
                                 .child(dot(theme::blue().opacity(0.65), 5.))
-                                .child(format!("缓存 {}", format_bytes(snap.mem_cached))),
+                                .child(tf!("缓存 {}", "Cached {}", format_bytes(snap.mem_cached))),
                         ),
                 ),
         );
@@ -1827,10 +2009,14 @@ impl TuxLensApp {
         // --- Network card --------------------------------------------------
         let net_card = metric_card(
             "network",
-            "网络吞吐",
+            i18n::tr("网络吞吐", "Network"),
             theme::net_rx(),
             &format!("↓ {}", format_rate_compact(snap.net_rx_bps)),
-            &format!("↑ {} · 不含回环", format_rate(snap.net_tx_bps)),
+            &tf!(
+                "↑ {} · 不含回环",
+                "↑ {} · no loopback",
+                format_rate(snap.net_tx_bps)
+            ),
             theme::net_rx(),
             div().w_full().h(px(34.)).child(dual_line_chart(
                 self.history.rx.iter().copied().collect(),
@@ -1852,7 +2038,7 @@ impl TuxLensApp {
                         .items_center()
                         .gap(px(4.))
                         .child(dot(theme::net_rx(), 5.))
-                        .child("接收"),
+                        .child(i18n::tr("接收", "Receive")),
                 )
                 .child(
                     div()
@@ -1860,17 +2046,22 @@ impl TuxLensApp {
                         .items_center()
                         .gap(px(4.))
                         .child(dot(theme::net_tx(), 5.))
-                        .child("发送"),
+                        .child(i18n::tr("发送", "Send")),
                 ),
         );
 
         // --- Load + disk card ----------------------------------------------
         let load_card = metric_card(
             "load",
-            "负载与磁盘",
+            i18n::tr("负载与磁盘", "Load & Disk"),
             theme::amber(),
             &format!("{:.2}", snap.load1),
-            &format!("5 分钟 {:.2} · 15 分钟 {:.2}", snap.load5, snap.load15),
+            &tf!(
+                "5 分钟 {:.2} · 15 分钟 {:.2}",
+                "5 min {:.2} · 15 min {:.2}",
+                snap.load5,
+                snap.load15
+            ),
             theme::amber(),
             div()
                 .flex()
@@ -1893,8 +2084,8 @@ impl TuxLensApp {
                         .font_family(theme::FONT_MONO)
                         .text_size(px(10.))
                         .text_color(theme::text_muted())
-                        .child(format!("读 {}", format_rate(snap.disk_read_bps)))
-                        .child(format!("写 {}", format_rate(snap.disk_write_bps))),
+                        .child(tf!("读 {}", "Read {}", format_rate(snap.disk_read_bps)))
+                        .child(tf!("写 {}", "Write {}", format_rate(snap.disk_write_bps))),
                 ),
         );
 
@@ -1932,14 +2123,14 @@ impl TuxLensApp {
                     .text_size(px(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text())
-                    .child(format!("{selected_count} 个进程")),
+                    .child(process_count(selected_count)),
             );
         if selected_count != total {
             left = left.child(
                 div()
                     .text_size(px(11.5))
                     .text_color(theme::text_muted())
-                    .child(format!("共 {total} 个")),
+                    .child(tf!("共 {total} 个", "of {total}")),
             );
         }
 
@@ -2047,7 +2238,7 @@ impl TuxLensApp {
                             .text_size(px(11.5))
                             .text_color(theme::danger())
                             .truncate()
-                            .child(format!("查询语法有误：{error}")),
+                            .child(tf!("查询语法有误：{error}", "Query syntax error: {error}")),
                     ),
             );
         }
@@ -2078,11 +2269,15 @@ impl TuxLensApp {
                             .text_size(px(11.))
                             .text_color(theme::text_muted())
                             .child(if self.paused {
-                                "已暂停".to_string()
+                                i18n::tr("已暂停", "Paused").to_string()
                             } else if let Some(updated) = self.last_updated {
-                                format!("实时 · {:.0} 秒前更新", updated.elapsed().as_secs_f32())
+                                tf!(
+                                    "实时 · {:.0} 秒前更新",
+                                    "Live · updated {:.0}s ago",
+                                    updated.elapsed().as_secs_f32()
+                                )
                             } else {
-                                "正在采样…".to_string()
+                                i18n::tr("正在采样…", "Sampling…").to_string()
                             }),
                     ),
             )
@@ -2111,7 +2306,7 @@ impl TuxLensApp {
                         div()
                             .text_size(px(11.5))
                             .text_color(detail_color)
-                            .child("详情"),
+                            .child(i18n::tr("详情", "Details")),
                     ),
             );
 
@@ -2192,13 +2387,43 @@ impl TuxLensApp {
             .border_t_1()
             .border_b_1()
             .border_color(theme::border_soft())
-            .child(self.sort_header_cell(SortKey::Name, "进程名称 / 可执行路径", None, false, cx))
-            .child(self.sort_header_cell(SortKey::Kind, "类型", Some(COL_KIND), false, cx))
+            .child(self.sort_header_cell(
+                SortKey::Name,
+                i18n::tr("进程名称 / 可执行路径", "Process / Executable path"),
+                None,
+                false,
+                cx,
+            ))
+            .child(self.sort_header_cell(
+                SortKey::Kind,
+                i18n::tr("类型", "Kind"),
+                Some(COL_KIND),
+                false,
+                cx,
+            ))
             .child(self.sort_header_cell(SortKey::Cpu, "CPU", Some(COL_CPU), false, cx))
-            .child(self.sort_header_cell(SortKey::Memory, "内存", Some(COL_MEM), false, cx))
-            .child(self.sort_header_cell(SortKey::Threads, "线程", Some(COL_THREADS), false, cx))
+            .child(self.sort_header_cell(
+                SortKey::Memory,
+                i18n::tr("内存", "Memory"),
+                Some(COL_MEM),
+                false,
+                cx,
+            ))
+            .child(self.sort_header_cell(
+                SortKey::Threads,
+                i18n::tr("线程", "Threads"),
+                Some(COL_THREADS),
+                false,
+                cx,
+            ))
             .child(self.sort_header_cell(SortKey::Pid, "PID", Some(COL_PID), false, cx))
-            .child(self.sort_header_cell(SortKey::User, "用户", Some(COL_USER), false, cx))
+            .child(self.sort_header_cell(
+                SortKey::User,
+                i18n::tr("用户", "User"),
+                Some(COL_USER),
+                false,
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -2230,19 +2455,28 @@ impl TuxLensApp {
 
         if rows.is_empty() {
             let message = if self.search_error.is_some() {
-                "查询条件有误，请修改搜索框中的表达式"
+                i18n::tr(
+                    "查询条件有误，请修改搜索框中的表达式",
+                    "Invalid query — edit the expression in the search box",
+                )
             } else if self.selected_pid.is_some()
                 || !self.search.is_empty()
                 || self.selection != Selection::All
             {
-                "没有符合条件的进程"
+                i18n::tr("没有符合条件的进程", "No matching processes")
             } else {
-                "正在读取 /proc…"
+                i18n::tr("正在读取 /proc…", "Reading /proc…")
             };
             let hint = if self.selection != Selection::All {
-                "可以调整搜索条件，或在分组编辑器中放宽规则。"
+                i18n::tr(
+                    "可以调整搜索条件，或在分组编辑器中放宽规则。",
+                    "Adjust the search or relax the rules in the group editor.",
+                )
             } else {
-                "试试搜索 cpu>5、mem>500MB，或从左侧选择一个分组。"
+                i18n::tr(
+                    "试试搜索 cpu>5、mem>500MB，或从左侧选择一个分组。",
+                    "Try cpu>5 or mem>500MB, or pick a group on the left.",
+                )
             };
             return div()
                 .flex()
@@ -2291,7 +2525,7 @@ impl TuxLensApp {
                     } else if index % 2 == 0 {
                         rgba(0x00000000).into()
                     } else {
-                        rgba(0xffffff05).into()
+                        theme::row_alt()
                     };
 
                     let row_el = div()
@@ -2533,13 +2767,16 @@ impl TuxLensApp {
                                 .text_size(px(18.))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(theme::text())
-                                .child("分组总览"),
+                                .child(i18n::tr("分组总览", "Group Overview")),
                         )
                         .child(
                             div()
                                 .text_size(px(12.))
                                 .text_color(theme::text_muted())
-                                .child("把进程按你的方式归类：内置分类、动态条件树、静态成员与规则库引用，都会在这里实时汇总。"),
+                                .child(i18n::tr(
+                                "把进程按你的方式归类：内置分类、动态条件树、静态成员与规则库引用，都会在这里实时汇总。",
+                                "Classify processes your way: built-in categories, dynamic condition trees, static members and rule references are all summarized live.",
+                            )),
                         ),
                 )
                 .child(
@@ -2555,11 +2792,11 @@ impl TuxLensApp {
                         .cursor_pointer()
                         .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::bg())
+                        .text_color(theme::on_accent())
                         .hover(|style| style.bg(theme::accent_hi()))
                         .on_click(cx.listener(|this, _, window, cx| this.open_group_editor(None, window, cx)))
-                        .child(icon("plus", 14., theme::bg()))
-                        .child("新建分组"),
+                        .child(icon("plus", 14., theme::on_accent()))
+                        .child(i18n::tr("新建分组", "New Group")),
                 ),
         );
 
@@ -2637,7 +2874,7 @@ impl TuxLensApp {
                         .text_size(px(10.5))
                         .text_color(theme::text_muted())
                         .child(format!("CPU {:.1}%", cpu))
-                        .child(format!("内存 {}", format_bytes_short(mem))),
+                        .child(tf!("内存 {}", "Mem {}", format_bytes_short(mem))),
                 );
             category_tiles = category_tiles.child(tile);
         }
@@ -2646,7 +2883,10 @@ impl TuxLensApp {
                 .flex()
                 .flex_col()
                 .gap(px(9.))
-                .child(section_caption("内置分类 · 与规则库共用判定逻辑"))
+                .child(section_caption(i18n::tr(
+                    "内置分类 · 与规则库共用判定逻辑",
+                    "Built-in categories · same evaluator as the rule library",
+                )))
                 .child(category_tiles),
         );
 
@@ -2684,9 +2924,15 @@ impl TuxLensApp {
                         .text_size(px(11.5))
                         .text_color(theme::text_muted())
                         .child(if group.is_dynamic {
-                            "当前没有匹配的进程，编辑条件或等待新进程出现"
+                            i18n::tr(
+                                "当前没有匹配的进程，编辑条件或等待新进程出现",
+                                "No matching processes yet — edit the conditions or wait for new processes",
+                            )
                         } else {
-                            "还没有成员，编辑分组并勾选要固定的进程"
+                            i18n::tr(
+                                "还没有成员，编辑分组并勾选要固定的进程",
+                                "No members yet — edit the group and pick processes to pin",
+                            )
                         }),
                 );
             } else {
@@ -2772,19 +3018,20 @@ impl TuxLensApp {
                                         .text_size(px(10.5))
                                         .text_color(theme::text_muted())
                                         .child(if group.is_dynamic {
-                                            "动态条件树"
+                                            i18n::tr("动态条件树", "Dynamic tree")
                                         } else {
-                                            "静态成员"
+                                            i18n::tr("静态成员", "Static members")
                                         })
                                         .child(dot(theme::text_faint(), 3.))
                                         .child(if group.include_children {
-                                            "包含子进程"
+                                            i18n::tr("包含子进程", "Includes children")
                                         } else {
-                                            "不含子进程"
+                                            i18n::tr("不含子进程", "No children")
                                         })
                                         .child(dot(theme::text_faint(), 3.))
-                                        .child(format!(
+                                        .child(tf!(
                                             "{} 个条件/成员",
+                                            "{} rules/members",
                                             if group.is_dynamic {
                                                 group.condition.leaf_count()
                                             } else {
@@ -2792,8 +3039,11 @@ impl TuxLensApp {
                                             }
                                         ))
                                         .when(!referenced.is_empty(), |el| {
-                                            el.child(dot(theme::text_faint(), 3.))
-                                                .child(format!("引用 {} 条规则", referenced.len()))
+                                            el.child(dot(theme::text_faint(), 3.)).child(tf!(
+                                                "引用 {} 条规则",
+                                                "{} rule refs",
+                                                referenced.len()
+                                            ))
                                         }),
                                 ),
                         )
@@ -2876,7 +3126,7 @@ impl TuxLensApp {
                                     div()
                                         .text_size(px(10.5))
                                         .text_color(theme::text_muted())
-                                        .child("进程"),
+                                        .child(i18n::tr("进程", "Processes")),
                                 ),
                         )
                         .child(
@@ -2914,7 +3164,7 @@ impl TuxLensApp {
                                     div()
                                         .text_size(px(10.5))
                                         .text_color(theme::text_muted())
-                                        .child("内存"),
+                                        .child(i18n::tr("内存", "Memory")),
                                 ),
                         ),
                 )
@@ -2942,7 +3192,14 @@ impl TuxLensApp {
                                 .on_click(
                                     cx.listener(move |this, _, _, cx| this.select_group(gid, cx)),
                                 )
-                                .child(format!("查看 {count} 个进程"))
+                                .child(if i18n::is_zh() {
+                                    format!("查看 {count} 个进程")
+                                } else {
+                                    format!(
+                                        "View {count} {}",
+                                        i18n::plural(count, "process", "processes")
+                                    )
+                                })
                                 .child(icon("chevron-right", 12., color)),
                         )
                         .child(
@@ -2950,16 +3207,18 @@ impl TuxLensApp {
                                 .text_size(px(10.5))
                                 .text_color(theme::text_faint())
                                 .child(if group.is_dynamic {
-                                    format!(
-                                        "布尔条件树 · {}",
-                                        if group.condition.negated {
-                                            "根取反"
-                                        } else {
-                                            "实时求值"
-                                        }
-                                    )
+                                    if group.condition.negated {
+                                        i18n::tr(
+                                            "布尔条件树 · 根取反",
+                                            "Boolean tree · negated root",
+                                        )
+                                        .to_string()
+                                    } else {
+                                        i18n::tr("布尔条件树 · 实时求值", "Boolean tree · live")
+                                            .to_string()
+                                    }
                                 } else {
-                                    "按可执行路径固定".into()
+                                    i18n::tr("按可执行路径固定", "Pinned by executable path").into()
                                 }),
                         ),
                 );
@@ -3005,7 +3264,7 @@ impl TuxLensApp {
                     .text_size(px(13.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text())
-                    .child("新建分组"),
+                    .child(i18n::tr("新建分组", "New Group")),
             )
             .child(
                 div()
@@ -3013,9 +3272,10 @@ impl TuxLensApp {
                     .line_height(px(17.))
                     .text_color(theme::text_muted())
                     .text_center()
-                    .child(
+                    .child(i18n::tr(
                         "用 AND / OR / NOT 条件树、静态成员、规则库引用与分组嵌套，创建任意分类。",
-                    ),
+                        "Build any category with AND / OR / NOT trees, static members, rule library references and nested groups.",
+                    )),
             );
         grid = grid.child(add_tile);
 
@@ -3024,8 +3284,9 @@ impl TuxLensApp {
                 .flex()
                 .flex_col()
                 .gap(px(9.))
-                .child(section_caption(&format!(
+                .child(section_caption(&tf!(
                     "我的分组 · {}",
+                    "My Groups · {}",
                     self.groups.len()
                 )))
                 .child(grid),
@@ -3082,7 +3343,7 @@ impl TuxLensApp {
                             .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text_dim())
-                            .child("进程详情"),
+                            .child(i18n::tr("进程详情", "Process Details")),
                     ),
             )
             .child(
@@ -3118,14 +3379,17 @@ impl TuxLensApp {
                                 .text_size(px(14.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::text_dim())
-                                .child("选择一个进程"),
+                                .child(i18n::tr("选择一个进程", "Select a process")),
                         )
                         .child(
                             div()
                                 .text_size(px(12.))
                                 .line_height(px(19.))
                                 .text_color(theme::text_muted())
-                                .child("点击任意进程，查看命令行、内存拆分与 cgroup，或将它快速加入自定义分组。"),
+                                .child(i18n::tr(
+                                    "点击任意进程，查看命令行、内存拆分与 cgroup，或将它快速加入自定义分组。",
+                                    "Click any process to inspect its command line, memory breakdown and cgroup, or add it to a custom group.",
+                                )),
                         )
                         .child(
                             div()
@@ -3150,7 +3414,7 @@ impl TuxLensApp {
                                                 .text_size(px(11.5))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(theme::text_dim())
-                                                .child("分组提示"),
+                                                .child(i18n::tr("分组提示", "Grouping tip")),
                                         ),
                                 )
                                 .child(
@@ -3158,7 +3422,10 @@ impl TuxLensApp {
                                         .text_size(px(11.))
                                         .line_height(px(17.))
                                         .text_color(theme::text_muted())
-                                        .child("在分组编辑器中，可以把“引用分组”放进条件树，成员变化会实时同步。"),
+                                        .child(i18n::tr(
+                                            "在分组编辑器中，可以把“引用分组”放进条件树，成员变化会实时同步。",
+                                            "In the group editor you can place a “Group reference” inside a condition tree; membership stays in sync live.",
+                                        )),
                                 ),
                         ),
                 )
@@ -3172,7 +3439,7 @@ impl TuxLensApp {
                         .p(px(20.))
                         .text_size(px(12.))
                         .text_color(theme::text_muted())
-                        .child("进程已退出"),
+                        .child(i18n::tr("进程已退出", "Process exited")),
                 )
                 .into_any_element();
         };
@@ -3243,7 +3510,7 @@ impl TuxLensApp {
                     .font_family(theme::FONT_MONO)
                     .text_color(theme::text_muted())
                     .child(if process.exe.is_empty() {
-                        "（无可执行路径）".into()
+                        i18n::tr("（无可执行路径）", "(no executable path)").into()
                     } else {
                         process.exe.clone()
                     }),
@@ -3296,9 +3563,13 @@ impl TuxLensApp {
                     .flex()
                     .gap(px(8.))
                     .child(stat(
-                        "CPU 占用",
+                        i18n::tr("CPU 占用", "CPU usage"),
                         format!("{:.1}%", process.cpu_percent),
-                        format!("{} 线程 · 单核为 100%", process.threads),
+                        tf!(
+                            "{} 线程 · 单核为 100%",
+                            "{} threads · 100%/core",
+                            process.threads
+                        ),
                         if process.cpu_percent >= 50.0 {
                             theme::rose()
                         } else {
@@ -3306,9 +3577,13 @@ impl TuxLensApp {
                         },
                     ))
                     .child(stat(
-                        "常驻内存 RSS",
+                        i18n::tr("常驻内存 RSS", "Resident memory (RSS)"),
                         format_bytes_short(process.rss_bytes),
-                        format!("虚拟 {}", format_bytes_short(process.virtual_bytes)),
+                        tf!(
+                            "虚拟 {}",
+                            "Virtual {}",
+                            format_bytes_short(process.virtual_bytes)
+                        ),
                         theme::mem(),
                     )),
             )
@@ -3317,19 +3592,27 @@ impl TuxLensApp {
                     .flex()
                     .gap(px(8.))
                     .child(stat(
-                        "Nice / 状态",
+                        i18n::tr("Nice / 状态", "Nice / state"),
                         format!("{} · {}", process.nice, process.state),
                         state_label.to_string(),
                         theme::text(),
                     ))
                     .child(stat(
-                        "磁盘 I/O",
+                        i18n::tr("磁盘 I/O", "Disk I/O"),
                         format_rate(process.disk_read_bps + process.disk_write_bps),
-                        format!(
-                            "读 {} · 写 {}",
-                            format_rate(process.disk_read_bps),
-                            format_rate(process.disk_write_bps)
-                        ),
+                        if i18n::is_zh() {
+                            format!(
+                                "读 {} · 写 {}",
+                                format_rate(process.disk_read_bps),
+                                format_rate(process.disk_write_bps)
+                            )
+                        } else {
+                            format!(
+                                "R {} · W {}",
+                                format_rate_compact(process.disk_read_bps),
+                                format_rate_compact(process.disk_write_bps)
+                            )
+                        },
                         theme::violet(),
                     )),
             );
@@ -3341,7 +3624,7 @@ impl TuxLensApp {
             .gap(px(8.))
             .px(px(16.))
             .pt(px(14.))
-            .child(section_caption("最近趋势"))
+            .child(section_caption(i18n::tr("最近趋势", "Recent Trend")))
             .child(
                 div()
                     .flex()
@@ -3396,7 +3679,7 @@ impl TuxLensApp {
                                         div()
                                             .text_size(px(10.5))
                                             .text_color(theme::text_muted())
-                                            .child("内存 MB"),
+                                            .child(i18n::tr("内存 MB", "Memory MB")),
                                     )
                                     .child(
                                         div()
@@ -3428,38 +3711,45 @@ impl TuxLensApp {
                 .gap(px(7.))
                 .px(px(16.))
                 .pt(px(16.))
-                .child(section_caption("身份与归属"))
-                .child(detail_row("父进程 PID", &process.ppid.to_string(), true))
+                .child(section_caption(i18n::tr(
+                    "身份与归属",
+                    "Identity & Ownership",
+                )))
                 .child(detail_row(
-                    "运行用户",
+                    i18n::tr("父进程 PID", "Parent PID"),
+                    &process.ppid.to_string(),
+                    true,
+                ))
+                .child(detail_row(
+                    i18n::tr("运行用户", "User"),
                     &format!("{} ({})", process.user, process.uid),
                     false,
                 ))
                 .child(detail_row(
-                    "进程状态",
+                    i18n::tr("进程状态", "State"),
                     &format!("{} · {}", state_label, process.state),
                     false,
                 ))
                 .child(detail_row(
-                    "启动时间",
+                    i18n::tr("启动时间", "Started"),
                     &format_start_time(process.start_time),
                     true,
                 ))
                 .child(detail_row(
-                    "控制终端",
+                    i18n::tr("控制终端", "Controlling terminal"),
                     if process.has_tty {
-                        "有（终端进程）"
+                        i18n::tr("有（终端进程）", "Yes (terminal process)")
                     } else {
-                        "无"
+                        i18n::tr("无", "No")
                     },
                     false,
                 ))
                 .child(detail_row(
-                    "打开的文件描述符",
+                    i18n::tr("打开的文件描述符", "Open file descriptors"),
                     &process
                         .open_fds
                         .map(|n| n.to_string())
-                        .unwrap_or_else(|| "无权限读取".into()),
+                        .unwrap_or_else(|| i18n::tr("无权限读取", "No permission").into()),
                     true,
                 )),
         );
@@ -3475,7 +3765,7 @@ impl TuxLensApp {
                 .gap(px(7.))
                 .px(px(16.))
                 .pt(px(16.))
-                .child(section_caption("内存拆分"))
+                .child(section_caption(i18n::tr("内存拆分", "Memory Breakdown")))
                 .child(
                     div()
                         .flex()
@@ -3493,32 +3783,33 @@ impl TuxLensApp {
                         ),
                 )
                 .child(detail_row(
-                    "常驻内存 RSS",
+                    i18n::tr("常驻内存 RSS", "Resident memory (RSS)"),
                     &format_bytes(process.rss_bytes),
                     true,
                 ))
                 .child(detail_row(
-                    "比例内存 PSS",
-                    &pss.map(format_bytes).unwrap_or_else(|| "正在采样…".into()),
+                    i18n::tr("比例内存 PSS", "Proportional memory (PSS)"),
+                    &pss.map(format_bytes)
+                        .unwrap_or_else(|| i18n::tr("正在采样…", "Sampling…").into()),
                     true,
                 ))
                 .child(detail_row(
-                    "私有内存",
+                    i18n::tr("私有内存", "Private memory"),
                     &format_bytes(process.private_bytes),
                     true,
                 ))
                 .child(detail_row(
-                    "共享内存",
+                    i18n::tr("共享内存", "Shared memory"),
                     &format_bytes(process.shared_bytes),
                     true,
                 ))
                 .child(detail_row(
-                    "虚拟内存",
+                    i18n::tr("虚拟内存", "Virtual memory"),
                     &format_bytes(process.virtual_bytes),
                     true,
                 ))
                 .child(detail_row(
-                    "交换占用",
+                    i18n::tr("交换占用", "Swap"),
                     &process
                         .swap_bytes
                         .map(format_bytes)
@@ -3535,14 +3826,21 @@ impl TuxLensApp {
                 .gap(px(7.))
                 .px(px(16.))
                 .pt(px(16.))
-                .child(section_caption("命令行与 cgroup"))
+                .child(section_caption(i18n::tr(
+                    "命令行与 cgroup",
+                    "Command Line & cgroup",
+                )))
                 .child(code_block(if process.cmdline.is_empty() {
-                    "（内核线程或无法读取命令行）".into()
+                    i18n::tr(
+                        "（内核线程或无法读取命令行）",
+                        "(kernel thread or command line unavailable)",
+                    )
+                    .into()
                 } else {
                     process.cmdline.clone()
                 }))
                 .child(code_block(if process.cgroup.is_empty() {
-                    "（无 cgroup 信息）".into()
+                    i18n::tr("（无 cgroup 信息）", "(no cgroup information)").into()
                 } else {
                     process.cgroup.clone()
                 })),
@@ -3556,7 +3854,10 @@ impl TuxLensApp {
                     .text_size(px(11.5))
                     .line_height(px(18.))
                     .text_color(theme::text_muted())
-                    .child("还没有自定义分组。新建一个，把这个进程直接加入。"),
+                    .child(i18n::tr(
+                        "还没有自定义分组。新建一个，把这个进程直接加入。",
+                        "No custom groups yet. Create one and add this process directly.",
+                    )),
             );
         }
         for group in &self.groups {
@@ -3581,7 +3882,7 @@ impl TuxLensApp {
                     .text_size(px(10.5))
                     .text_color(gcolor)
                     .child(icon("check", 11., gcolor))
-                    .child("已匹配")
+                    .child(i18n::tr("已匹配", "Matched"))
             } else {
                 div()
                     .id(eid("add-to-group", group.id))
@@ -3607,7 +3908,7 @@ impl TuxLensApp {
                         this.add_process_to_group(gid, pid, cx);
                     }))
                     .child(icon("plus", 11., theme::text_muted()))
-                    .child("加入")
+                    .child(i18n::tr("加入", "Add"))
             };
             group_actions = group_actions.child(
                 div()
@@ -3642,7 +3943,7 @@ impl TuxLensApp {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(section_caption("加入自定义分组"))
+                        .child(section_caption(i18n::tr("加入自定义分组", "Add to Custom Group")))
                         .child(
                             div()
                                 .id("detail-new-group")
@@ -3660,7 +3961,7 @@ impl TuxLensApp {
                                     this.open_group_editor_for_process(pid, window, cx)
                                 }))
                                 .child(icon("plus", 11., theme::accent_hi()))
-                                .child("新建并加入"),
+                                .child(i18n::tr("新建并加入", "New & Add")),
                         ),
                 )
                 .child(
@@ -3668,7 +3969,10 @@ impl TuxLensApp {
                         .text_size(px(10.5))
                         .line_height(px(16.))
                         .text_color(theme::text_muted())
-                        .child("动态分组会追加一条“名称包含”条件；静态分组会固定此可执行文件。"),
+                        .child(i18n::tr(
+                        "动态分组会追加一条“名称包含”条件；静态分组会固定此可执行文件。",
+                        "A dynamic group gets a new “Name contains” condition; a static group pins this executable.",
+                    )),
                 )
                 .child(group_actions),
         );
@@ -3682,10 +3986,18 @@ impl TuxLensApp {
     // -----------------------------------------------------------------------
 
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_window_title(i18n::tr(
+            "TuxLens — Linux 资源洞察",
+            "TuxLens — Linux Resource Insight",
+        ));
         #[cfg(debug_assertions)]
         if !self.debug_env_applied {
             self.debug_env_applied = true;
             self.apply_debug_env(window, cx);
+        }
+        if self.language_dirty {
+            self.language_dirty = false;
+            self.refresh_language(window, cx);
         }
         self.ensure_editor_inputs(cx);
 
@@ -3926,14 +4238,23 @@ fn section_caption(label: &str) -> AnyElement {
 
 fn state_text(state: char) -> &'static str {
     match state {
-        'R' => "运行中",
-        'S' => "可中断睡眠",
-        'D' => "不可中断睡眠",
-        'T' | 't' => "已停止",
-        'Z' => "僵尸",
-        'I' => "空闲",
-        'X' | 'x' => "已退出",
-        _ => "未知",
+        'R' => i18n::tr("运行中", "Running"),
+        'S' => i18n::tr("可中断睡眠", "Interruptible sleep"),
+        'D' => i18n::tr("不可中断睡眠", "Uninterruptible sleep"),
+        'T' | 't' => i18n::tr("已停止", "Stopped"),
+        'Z' => i18n::tr("僵尸", "Zombie"),
+        'I' => i18n::tr("空闲", "Idle"),
+        'X' | 'x' => i18n::tr("已退出", "Exited"),
+        _ => i18n::tr("未知", "Unknown"),
+    }
+}
+
+/// Localized process count used across headers, cards and empty states.
+fn process_count(count: usize) -> String {
+    if i18n::is_zh() {
+        format!("{count} 个进程")
+    } else {
+        format!("{count} {}", i18n::plural(count, "process", "processes"))
     }
 }
 

@@ -68,4 +68,8 @@ icons!(
     "clock",
     "filter",
     "alert",
+    "sun",
+    "moon",
+    "language",
+    "palette",
 );

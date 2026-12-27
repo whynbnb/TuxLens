@@ -7,11 +7,13 @@
 //! to descendants.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::LazyLock;
 
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+use crate::i18n::{self, tr};
+use crate::tf;
 
 // ---------------------------------------------------------------------------
 // Processes
@@ -30,21 +32,21 @@ pub enum ProcessKind {
 impl ProcessKind {
     pub fn label(self) -> &'static str {
         match self {
-            ProcessKind::Kernel => "内核线程",
-            ProcessKind::System => "系统服务",
-            ProcessKind::Desktop => "桌面应用",
-            ProcessKind::Service => "用户服务",
-            ProcessKind::Other => "其他进程",
+            ProcessKind::Kernel => tr("内核线程", "Kernel thread"),
+            ProcessKind::System => tr("系统服务", "System service"),
+            ProcessKind::Desktop => tr("桌面应用", "Desktop app"),
+            ProcessKind::Service => tr("用户服务", "User service"),
+            ProcessKind::Other => tr("其他进程", "Other process"),
         }
     }
 
     pub fn short_label(self) -> &'static str {
         match self {
-            ProcessKind::Kernel => "内核",
-            ProcessKind::System => "系统",
-            ProcessKind::Desktop => "桌面",
-            ProcessKind::Service => "服务",
-            ProcessKind::Other => "其他",
+            ProcessKind::Kernel => tr("内核", "Kernel"),
+            ProcessKind::System => tr("系统", "System"),
+            ProcessKind::Desktop => tr("桌面", "Desktop"),
+            ProcessKind::Service => tr("服务", "Service"),
+            ProcessKind::Other => tr("其他", "Other"),
         }
     }
 
@@ -88,10 +90,10 @@ impl ProcessCategory {
 
     pub fn label(self) -> &'static str {
         match self {
-            ProcessCategory::System => "系统核心",
-            ProcessCategory::Desktop => "桌面应用",
-            ProcessCategory::Service => "用户服务",
-            ProcessCategory::Other => "其他进程",
+            ProcessCategory::System => tr("系统核心", "System Core"),
+            ProcessCategory::Desktop => tr("桌面应用", "Desktop Apps"),
+            ProcessCategory::Service => tr("用户服务", "User Services"),
+            ProcessCategory::Other => tr("其他进程", "Other Processes"),
         }
     }
 }
@@ -329,11 +331,11 @@ pub fn format_duration(secs: u64) -> String {
     let hours = (secs % 86_400) / 3600;
     let minutes = (secs % 3600) / 60;
     if days > 0 {
-        format!("{days}天 {hours}小时")
+        tf!("{days}天 {hours}小时", "{days}d {hours}h")
     } else if hours > 0 {
-        format!("{hours}小时 {minutes}分")
+        tf!("{hours}小时 {minutes}分", "{hours}h {minutes}m")
     } else {
-        format!("{minutes}分钟")
+        tf!("{minutes}分钟", "{minutes}m")
     }
 }
 
@@ -371,56 +373,74 @@ pub enum ValueMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Choice {
     pub value: &'static str,
-    pub label: &'static str,
+    pub label_zh: &'static str,
+    pub label_en: &'static str,
+}
+
+impl Choice {
+    pub fn label(&self) -> &'static str {
+        tr(self.label_zh, self.label_en)
+    }
 }
 
 pub const STATE_CHOICES: &[Choice] = &[
     Choice {
         value: "R",
-        label: "运行中 (R)",
+        label_zh: "运行中 (R)",
+        label_en: "Running (R)",
     },
     Choice {
         value: "S",
-        label: "可中断睡眠 (S)",
+        label_zh: "可中断睡眠 (S)",
+        label_en: "Interruptible sleep (S)",
     },
     Choice {
         value: "D",
-        label: "不可中断睡眠 (D)",
+        label_zh: "不可中断睡眠 (D)",
+        label_en: "Uninterruptible sleep (D)",
     },
     Choice {
         value: "T",
-        label: "已停止 (T)",
+        label_zh: "已停止 (T)",
+        label_en: "Stopped (T)",
     },
     Choice {
         value: "Z",
-        label: "僵尸 (Z)",
+        label_zh: "僵尸 (Z)",
+        label_en: "Zombie (Z)",
     },
     Choice {
         value: "I",
-        label: "空闲 (I)",
+        label_zh: "空闲 (I)",
+        label_en: "Idle (I)",
     },
 ];
 
 const PROCESS_KIND_CHOICES: &[Choice] = &[
     Choice {
         value: "kernel",
-        label: "内核线程",
+        label_zh: "内核线程",
+        label_en: "Kernel thread",
     },
     Choice {
         value: "system",
-        label: "系统服务",
+        label_zh: "系统服务",
+        label_en: "System service",
     },
     Choice {
         value: "desktop",
-        label: "桌面应用",
+        label_zh: "桌面应用",
+        label_en: "Desktop app",
     },
     Choice {
         value: "service",
-        label: "用户服务",
+        label_zh: "用户服务",
+        label_en: "User service",
     },
     Choice {
         value: "other",
-        label: "其他进程",
+        label_zh: "其他进程",
+        label_en: "Other process",
     },
 ];
 
@@ -507,66 +527,125 @@ impl RuleKind {
             | RuleKind::NamePattern
             | RuleKind::CmdlineContains
             | RuleKind::ProcessKind
-            | RuleKind::State => "进程标识",
+            | RuleKind::State => tr("进程标识", "Process Identity"),
             RuleKind::PathContains
             | RuleKind::PathPrefix
             | RuleKind::PathEmpty
             | RuleKind::User
             | RuleKind::Uid
-            | RuleKind::CgroupContains => "路径与归属",
+            | RuleKind::CgroupContains => tr("路径与归属", "Paths & Ownership"),
             RuleKind::HasTty
             | RuleKind::Flatpak
             | RuleKind::Container
-            | RuleKind::SystemdService => "Linux 特性",
-            RuleKind::CpuAtLeast | RuleKind::MemAtLeastMb | RuleKind::ThreadsAtLeast => "资源阈值",
+            | RuleKind::SystemdService => tr("Linux 特性", "Linux Features"),
+            RuleKind::CpuAtLeast | RuleKind::MemAtLeastMb | RuleKind::ThreadsAtLeast => {
+                tr("资源阈值", "Resource Thresholds")
+            }
         }
     }
 
     pub fn title(self) -> &'static str {
         match self {
-            RuleKind::NameContains => "名称包含",
-            RuleKind::NameExact => "名称精确匹配",
-            RuleKind::NamePattern => "名称通配符",
-            RuleKind::CmdlineContains => "命令行包含",
-            RuleKind::PathContains => "可执行路径包含",
-            RuleKind::PathPrefix => "可执行路径前缀",
-            RuleKind::User => "运行用户",
+            RuleKind::NameContains => tr("名称包含", "Name contains"),
+            RuleKind::NameExact => tr("名称精确匹配", "Name equals"),
+            RuleKind::NamePattern => tr("名称通配符", "Name wildcard"),
+            RuleKind::CmdlineContains => tr("命令行包含", "Command line contains"),
+            RuleKind::PathContains => tr("可执行路径包含", "Executable path contains"),
+            RuleKind::PathPrefix => tr("可执行路径前缀", "Executable path starts with"),
+            RuleKind::User => tr("运行用户", "Run-as user"),
             RuleKind::Uid => "UID",
-            RuleKind::ProcessKind => "进程类型",
-            RuleKind::State => "进程状态",
-            RuleKind::CgroupContains => "Cgroup 包含",
-            RuleKind::PathEmpty => "无可执行路径",
-            RuleKind::HasTty => "拥有控制终端",
-            RuleKind::Flatpak => "Flatpak 应用",
-            RuleKind::Container => "容器内进程",
-            RuleKind::SystemdService => "systemd 服务单元",
-            RuleKind::CpuAtLeast => "CPU 占用 ≥ (%)",
-            RuleKind::MemAtLeastMb => "内存占用 ≥ (MB)",
-            RuleKind::ThreadsAtLeast => "线程数 ≥",
+            RuleKind::ProcessKind => tr("进程类型", "Process kind"),
+            RuleKind::State => tr("进程状态", "Process state"),
+            RuleKind::CgroupContains => tr("Cgroup 包含", "Cgroup contains"),
+            RuleKind::PathEmpty => tr("无可执行路径", "No executable path"),
+            RuleKind::HasTty => tr("拥有控制终端", "Has controlling terminal"),
+            RuleKind::Flatpak => tr("Flatpak 应用", "Flatpak app"),
+            RuleKind::Container => tr("容器内进程", "Container process"),
+            RuleKind::SystemdService => tr("systemd 服务单元", "systemd service unit"),
+            RuleKind::CpuAtLeast => tr("CPU 占用 ≥ (%)", "CPU usage ≥ (%)"),
+            RuleKind::MemAtLeastMb => tr("内存占用 ≥ (MB)", "Memory usage ≥ (MB)"),
+            RuleKind::ThreadsAtLeast => tr("线程数 ≥", "Threads ≥"),
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            RuleKind::NameContains => "进程名包含指定文本（忽略大小写）",
-            RuleKind::NameExact => "进程名与文本完全一致（忽略大小写）",
-            RuleKind::NamePattern => "支持 * 匹配任意字符、? 匹配单个字符",
-            RuleKind::CmdlineContains => "完整命令行包含指定文本",
-            RuleKind::PathContains => "可执行文件路径包含指定文本",
-            RuleKind::PathPrefix => "可执行文件路径以指定前缀开头",
-            RuleKind::PathEmpty => "无法读取可执行路径，通常是内核线程",
-            RuleKind::User => "以指定用户名运行的进程",
-            RuleKind::Uid => "以指定数字 UID 运行的进程",
-            RuleKind::ProcessKind => "按 Linux 会话与 cgroup 归类",
-            RuleKind::State => "按 /proc 中的单字母状态匹配",
-            RuleKind::CgroupContains => "cgroup 路径包含指定文本，例如 app.slice",
-            RuleKind::HasTty => "进程拥有控制终端，通常是终端里的命令",
-            RuleKind::Flatpak => "识别 Flatpak 沙箱中的应用进程",
-            RuleKind::Container => "识别 Docker / Podman / Kubernetes 等容器进程",
-            RuleKind::SystemdService => "cgroup 中包含 .service 单元",
-            RuleKind::CpuAtLeast => "当前 CPU 占用不低于阈值（100% = 单核满载）",
-            RuleKind::MemAtLeastMb => "当前 RSS 不低于阈值，单位 MB",
-            RuleKind::ThreadsAtLeast => "线程数量不低于阈值",
+            RuleKind::NameContains => tr(
+                "进程名包含指定文本（忽略大小写）",
+                "Process name contains the text (case-insensitive)",
+            ),
+            RuleKind::NameExact => tr(
+                "进程名与文本完全一致（忽略大小写）",
+                "Process name equals the text exactly (case-insensitive)",
+            ),
+            RuleKind::NamePattern => tr(
+                "支持 * 匹配任意字符、? 匹配单个字符",
+                "* matches any characters, ? matches one character",
+            ),
+            RuleKind::CmdlineContains => tr(
+                "完整命令行包含指定文本",
+                "Full command line contains the text",
+            ),
+            RuleKind::PathContains => tr(
+                "可执行文件路径包含指定文本",
+                "Executable path contains the text",
+            ),
+            RuleKind::PathPrefix => tr(
+                "可执行文件路径以指定前缀开头",
+                "Executable path starts with the prefix",
+            ),
+            RuleKind::PathEmpty => tr(
+                "无法读取可执行路径，通常是内核线程",
+                "Executable path is unreadable, usually a kernel thread",
+            ),
+            RuleKind::User => tr(
+                "以指定用户名运行的进程",
+                "Processes running as the given user name",
+            ),
+            RuleKind::Uid => tr(
+                "以指定数字 UID 运行的进程",
+                "Processes running as the given numeric UID",
+            ),
+            RuleKind::ProcessKind => tr(
+                "按 Linux 会话与 cgroup 归类",
+                "Classified from Linux session and cgroup",
+            ),
+            RuleKind::State => tr(
+                "按 /proc 中的单字母状态匹配",
+                "Matches the single-letter state from /proc",
+            ),
+            RuleKind::CgroupContains => tr(
+                "cgroup 路径包含指定文本，例如 app.slice",
+                "cgroup path contains the text, e.g. app.slice",
+            ),
+            RuleKind::HasTty => tr(
+                "进程拥有控制终端，通常是终端里的命令",
+                "Process has a controlling terminal, usually a shell command",
+            ),
+            RuleKind::Flatpak => tr(
+                "识别 Flatpak 沙箱中的应用进程",
+                "Detects apps running inside a Flatpak sandbox",
+            ),
+            RuleKind::Container => tr(
+                "识别 Docker / Podman / Kubernetes 等容器进程",
+                "Detects Docker / Podman / Kubernetes and similar containers",
+            ),
+            RuleKind::SystemdService => tr(
+                "cgroup 中包含 .service 单元",
+                "cgroup contains a .service unit",
+            ),
+            RuleKind::CpuAtLeast => tr(
+                "当前 CPU 占用不低于阈值（100% = 单核满载）",
+                "Current CPU usage is at least the threshold (100% = one full core)",
+            ),
+            RuleKind::MemAtLeastMb => tr(
+                "当前 RSS 不低于阈值，单位 MB",
+                "Current RSS is at least the threshold, in MB",
+            ),
+            RuleKind::ThreadsAtLeast => tr(
+                "线程数量不低于阈值",
+                "Thread count is at least the threshold",
+            ),
         }
     }
 
@@ -593,18 +672,21 @@ impl RuleKind {
 
     pub fn placeholder(self) -> &'static str {
         match self {
-            RuleKind::NameContains => "例如 firefox",
-            RuleKind::NameExact => "例如 systemd",
-            RuleKind::NamePattern => "例如 *chrome* 或 kworker*",
-            RuleKind::CmdlineContains => "例如 --type=renderer",
-            RuleKind::PathContains => "例如 /usr/lib/firefox",
-            RuleKind::PathPrefix => "例如 /opt/ 或 /usr/lib/systemd/",
-            RuleKind::User => "例如 root",
-            RuleKind::Uid => "例如 1000",
-            RuleKind::CgroupContains => "例如 app.slice 或 docker",
-            RuleKind::CpuAtLeast => "例如 5",
-            RuleKind::MemAtLeastMb => "例如 512",
-            RuleKind::ThreadsAtLeast => "例如 16",
+            RuleKind::NameContains => tr("例如 firefox", "e.g. firefox"),
+            RuleKind::NameExact => tr("例如 systemd", "e.g. systemd"),
+            RuleKind::NamePattern => tr("例如 *chrome* 或 kworker*", "e.g. *chrome* or kworker*"),
+            RuleKind::CmdlineContains => tr("例如 --type=renderer", "e.g. --type=renderer"),
+            RuleKind::PathContains => tr("例如 /usr/lib/firefox", "e.g. /usr/lib/firefox"),
+            RuleKind::PathPrefix => tr(
+                "例如 /opt/ 或 /usr/lib/systemd/",
+                "e.g. /opt/ or /usr/lib/systemd/",
+            ),
+            RuleKind::User => tr("例如 root", "e.g. root"),
+            RuleKind::Uid => tr("例如 1000", "e.g. 1000"),
+            RuleKind::CgroupContains => tr("例如 app.slice 或 docker", "e.g. app.slice or docker"),
+            RuleKind::CpuAtLeast => tr("例如 5", "e.g. 5"),
+            RuleKind::MemAtLeastMb => tr("例如 512", "e.g. 512"),
+            RuleKind::ThreadsAtLeast => tr("例如 16", "e.g. 16"),
             _ => "",
         }
     }
@@ -645,10 +727,10 @@ pub fn choice_label(choices: &[Choice], value: &str) -> String {
     choices
         .iter()
         .find(|c| c.value.eq_ignore_ascii_case(value.trim()))
-        .map(|c| c.label.to_string())
+        .map(|c| c.label().to_string())
         .unwrap_or_else(|| {
             if value.trim().is_empty() {
-                "未选择".into()
+                tr("未选择", "Not selected").into()
             } else {
                 value.trim().to_string()
             }
@@ -657,33 +739,48 @@ pub fn choice_label(choices: &[Choice], value: &str) -> String {
 
 pub fn describe_rule(rule: &GroupRule) -> String {
     let value = rule.value.trim();
+    let kind_title = rule.kind.title();
     match rule.kind.value_mode() {
-        ValueMode::None => rule.kind.title().to_string(),
+        ValueMode::None => kind_title.to_string(),
         ValueMode::Choice(choices) => {
             if value.is_empty() {
-                format!("{} = 未选择", rule.kind.title())
+                tf!("{kind_title} = 未选择", "{kind_title} = not selected")
             } else {
-                format!("{} = {}", rule.kind.title(), choice_label(choices, value))
+                let label = choice_label(choices, value);
+                format!("{kind_title} = {label}")
             }
         }
         ValueMode::Number => {
-            let (name, unit) = match rule.kind {
-                RuleKind::CpuAtLeast => ("CPU 占用", "%"),
-                RuleKind::MemAtLeastMb => ("内存占用", " MB"),
-                RuleKind::ThreadsAtLeast => ("线程数", ""),
-                _ => (rule.kind.title(), ""),
+            let name = match rule.kind {
+                RuleKind::CpuAtLeast => tr("CPU 占用", "CPU usage"),
+                RuleKind::MemAtLeastMb => tr("内存占用", "Memory usage"),
+                RuleKind::ThreadsAtLeast => tr("线程数", "Threads"),
+                _ => kind_title,
             };
             if value.is_empty() {
                 format!("{name} ≥ ?")
-            } else {
+            } else if i18n::is_zh() {
+                let unit = match rule.kind {
+                    RuleKind::CpuAtLeast => "%",
+                    RuleKind::MemAtLeastMb => " MB",
+                    _ => "",
+                };
                 format!("{name} ≥ {value}{unit}")
+            } else {
+                match rule.kind {
+                    RuleKind::CpuAtLeast => format!("{name} ≥ {value}%"),
+                    RuleKind::MemAtLeastMb => format!("{name} ≥ {value} MB"),
+                    _ => format!("{name} ≥ {value}"),
+                }
             }
         }
         ValueMode::Text => {
             if value.is_empty() {
-                format!("{} “…”（未填写）", rule.kind.title())
+                tf!("{kind_title} “…”（未填写）", "{kind_title} “…” (empty)")
+            } else if i18n::is_zh() {
+                format!("{kind_title}“{value}”")
             } else {
-                format!("{}“{}”", rule.kind.title(), value)
+                format!("{kind_title} “{value}”")
             }
         }
     }
@@ -924,7 +1021,7 @@ impl ProcessGroup {
             self.icon = default_icon();
         }
         if self.name.trim().is_empty() {
-            self.name = "未命名分组".into();
+            self.name = tr("未命名分组", "Untitled Group").into();
         }
     }
 
@@ -1034,15 +1131,15 @@ pub const GROUP_ICONS: [&str; 8] = [
 
 pub fn group_icon_label(icon: &str) -> &'static str {
     match icon {
-        "bolt" => "闪电",
-        "code" => "代码",
-        "globe" => "地球",
-        "cube" => "方块",
-        "terminal" => "终端",
-        "leaf" => "叶子",
-        "star" => "星星",
-        "layers" => "图层",
-        _ => "图层",
+        "bolt" => tr("闪电", "Bolt"),
+        "code" => tr("代码", "Code"),
+        "globe" => tr("地球", "Globe"),
+        "cube" => tr("方块", "Cube"),
+        "terminal" => tr("终端", "Terminal"),
+        "leaf" => tr("叶子", "Leaf"),
+        "star" => tr("星星", "Star"),
+        "layers" => tr("图层", "Layers"),
+        _ => tr("图层", "Layers"),
     }
 }
 
@@ -1099,145 +1196,187 @@ fn leaf_builtin(id: Uuid, name: &str, detail: &str, kind: RuleKind, value: &str)
     )
 }
 
-pub fn builtin_rules() -> &'static [SavedRule] {
-    static RULES: LazyLock<Vec<SavedRule>> = LazyLock::new(|| {
-        let any = |children: Vec<ConditionNode>| ConditionNode::group(Combinator::Any, children);
-        vec![
-            builtin_rule(
-                RULE_CAT_SYSTEM,
-                "系统核心",
+pub fn builtin_rules() -> Vec<SavedRule> {
+    let any = |children: Vec<ConditionNode>| ConditionNode::group(Combinator::Any, children);
+    vec![
+        builtin_rule(
+            RULE_CAT_SYSTEM,
+            tr("系统核心", "System Core"),
+            tr(
                 "内核线程与 systemd 系统服务的并集，是「系统核心」分类使用的同一套规则。",
-                SavedRuleContent::Condition {
-                    condition: any(vec![
-                        ConditionNode::rule_ref(RULE_KERNEL),
-                        ConditionNode::rule_ref(RULE_SYSTEM),
-                    ]),
-                },
+                "Union of kernel threads and systemd system services — the rule behind the System Core category.",
             ),
-            builtin_rule(
-                RULE_CAT_DESKTOP,
-                "桌面应用",
+            SavedRuleContent::Condition {
+                condition: any(vec![
+                    ConditionNode::rule_ref(RULE_KERNEL),
+                    ConditionNode::rule_ref(RULE_SYSTEM),
+                ]),
+            },
+        ),
+        builtin_rule(
+            RULE_CAT_DESKTOP,
+            tr("桌面应用", "Desktop Apps"),
+            tr(
                 "运行在桌面会话或应用作用域中的图形程序。",
-                SavedRuleContent::Condition {
-                    condition: any(vec![ConditionNode::rule_ref(RULE_DESKTOP)]),
-                },
+                "Graphical programs running in the desktop session or app scopes.",
             ),
-            builtin_rule(
-                RULE_CAT_SERVICE,
-                "用户服务",
+            SavedRuleContent::Condition {
+                condition: any(vec![ConditionNode::rule_ref(RULE_DESKTOP)]),
+            },
+        ),
+        builtin_rule(
+            RULE_CAT_SERVICE,
+            tr("用户服务", "User Services"),
+            tr(
                 "用户会话中的后台服务（例如音频、输入法、门户服务）。",
-                SavedRuleContent::Condition {
-                    condition: any(vec![ConditionNode::rule_ref(RULE_SERVICE)]),
-                },
+                "Background services in the user session (audio, input methods, portals).",
             ),
-            builtin_rule(
-                RULE_CAT_OTHER,
-                "其他进程",
+            SavedRuleContent::Condition {
+                condition: any(vec![ConditionNode::rule_ref(RULE_SERVICE)]),
+            },
+        ),
+        builtin_rule(
+            RULE_CAT_OTHER,
+            tr("其他进程", "Other Processes"),
+            tr(
                 "终端命令行等不属于以上分类的进程。",
-                SavedRuleContent::Condition {
-                    condition: any(vec![ConditionNode::rule_ref(RULE_OTHER)]),
-                },
+                "Terminal commands and other processes outside the categories above.",
             ),
-            leaf_builtin(
-                RULE_KERNEL,
-                "内核线程",
+            SavedRuleContent::Condition {
+                condition: any(vec![ConditionNode::rule_ref(RULE_OTHER)]),
+            },
+        ),
+        leaf_builtin(
+            RULE_KERNEL,
+            tr("内核线程", "Kernel threads"),
+            tr(
                 "没有用户态命令行、由内核创建的任务。",
-                RuleKind::ProcessKind,
-                "kernel",
+                "Kernel-created tasks without a userspace command line.",
             ),
-            leaf_builtin(
-                RULE_SYSTEM,
-                "系统服务",
+            RuleKind::ProcessKind,
+            "kernel",
+        ),
+        leaf_builtin(
+            RULE_SYSTEM,
+            tr("系统服务", "System services"),
+            tr(
                 "位于 system.slice、init.scope 等系统作用域的服务。",
-                RuleKind::ProcessKind,
-                "system",
+                "Services in system scopes such as system.slice or init.scope.",
             ),
-            leaf_builtin(
-                RULE_DESKTOP,
-                "桌面应用进程",
+            RuleKind::ProcessKind,
+            "system",
+        ),
+        leaf_builtin(
+            RULE_DESKTOP,
+            tr("桌面应用进程", "Desktop application processes"),
+            tr(
                 "位于 app.slice、session.slice、Flatpak/桌面作用域且不依附终端的进程。",
-                RuleKind::ProcessKind,
-                "desktop",
+                "Processes in app.slice, session.slice or Flatpak/desktop scopes without a controlling terminal.",
             ),
-            leaf_builtin(
-                RULE_SERVICE,
-                "用户后台服务",
+            RuleKind::ProcessKind,
+            "desktop",
+        ),
+        leaf_builtin(
+            RULE_SERVICE,
+            tr("用户后台服务", "User background services"),
+            tr(
                 "位于 user@UID.service 下的后台守护进程。",
-                RuleKind::ProcessKind,
-                "service",
+                "Background daemons under user@UID.service.",
             ),
-            leaf_builtin(
-                RULE_OTHER,
-                "终端与其他进程",
+            RuleKind::ProcessKind,
+            "service",
+        ),
+        leaf_builtin(
+            RULE_OTHER,
+            tr("终端与其他进程", "Terminal and other processes"),
+            tr(
                 "在终端中运行或无法归入其他类型的进程。",
-                RuleKind::ProcessKind,
-                "other",
+                "Processes running in a terminal or not fitting the other kinds.",
             ),
-            leaf_builtin(
-                RULE_FLATPAK,
-                "Flatpak 应用",
+            RuleKind::ProcessKind,
+            "other",
+        ),
+        leaf_builtin(
+            RULE_FLATPAK,
+            tr("Flatpak 应用", "Flatpak apps"),
+            tr(
                 "路径位于 /app/ 或 cgroup / 命令行包含 flatpak。",
-                RuleKind::Flatpak,
-                "",
+                "Path under /app/, or cgroup / command line mentions flatpak.",
             ),
-            leaf_builtin(
-                RULE_CONTAINER,
-                "容器内进程",
+            RuleKind::Flatpak,
+            "",
+        ),
+        leaf_builtin(
+            RULE_CONTAINER,
+            tr("容器内进程", "Container processes"),
+            tr(
                 "cgroup 属于 Docker、Podman、Kubernetes、LXC 或 containerd。",
-                RuleKind::Container,
-                "",
+                "cgroup belongs to Docker, Podman, Kubernetes, LXC or containerd.",
             ),
-            leaf_builtin(
-                RULE_SYSTEMD,
-                "systemd 服务",
+            RuleKind::Container,
+            "",
+        ),
+        leaf_builtin(
+            RULE_SYSTEMD,
+            tr("systemd 服务", "systemd services"),
+            tr(
                 "cgroup 中包含 .service 单元。",
-                RuleKind::SystemdService,
-                "",
+                "cgroup contains a .service unit.",
             ),
-            leaf_builtin(
-                RULE_TTY,
-                "终端会话",
+            RuleKind::SystemdService,
+            "",
+        ),
+        leaf_builtin(
+            RULE_TTY,
+            tr("终端会话", "Terminal sessions"),
+            tr(
                 "拥有控制终端（tty_nr 非 0）的进程。",
-                RuleKind::HasTty,
-                "",
+                "Processes with a controlling terminal (tty_nr is non-zero).",
             ),
-            leaf_builtin(
-                RULE_PATH_EMPTY,
-                "无可执行路径",
+            RuleKind::HasTty,
+            "",
+        ),
+        leaf_builtin(
+            RULE_PATH_EMPTY,
+            tr("无可执行路径", "No executable path"),
+            tr(
                 "读不到 /proc/PID/exe 的进程，常见于内核线程。",
-                RuleKind::PathEmpty,
-                "",
+                "Processes whose /proc/PID/exe cannot be read, usually kernel threads.",
             ),
-            leaf_builtin(
-                RULE_HIGH_CPU,
-                "高 CPU 占用",
+            RuleKind::PathEmpty,
+            "",
+        ),
+        leaf_builtin(
+            RULE_HIGH_CPU,
+            tr("高 CPU 占用", "High CPU usage"),
+            tr(
                 "当前 CPU 占用 ≥ 10%（100% 表示一个核心满载）。",
-                RuleKind::CpuAtLeast,
-                "10",
+                "Current CPU usage ≥ 10% (100% means one fully busy core).",
             ),
-            leaf_builtin(
-                RULE_HIGH_MEM,
-                "大内存占用",
-                "当前 RSS ≥ 1024 MB。",
-                RuleKind::MemAtLeastMb,
-                "1024",
-            ),
-            leaf_builtin(
-                RULE_MANY_THREADS,
-                "多线程进程",
-                "线程数 ≥ 16。",
-                RuleKind::ThreadsAtLeast,
-                "16",
-            ),
-        ]
-    });
-    &RULES
+            RuleKind::CpuAtLeast,
+            "10",
+        ),
+        leaf_builtin(
+            RULE_HIGH_MEM,
+            tr("大内存占用", "High memory usage"),
+            tr("当前 RSS ≥ 1024 MB。", "Current RSS ≥ 1024 MB."),
+            RuleKind::MemAtLeastMb,
+            "1024",
+        ),
+        leaf_builtin(
+            RULE_MANY_THREADS,
+            tr("多线程进程", "Many-thread processes"),
+            tr("线程数 ≥ 16。", "Thread count ≥ 16."),
+            RuleKind::ThreadsAtLeast,
+            "16",
+        ),
+    ]
 }
 
 /// Built-in rules + user rules, keyed by ID.
 pub fn rules_map(user_rules: &[SavedRule]) -> HashMap<Uuid, SavedRule> {
     let mut map: HashMap<Uuid, SavedRule> =
-        builtin_rules().iter().cloned().map(|r| (r.id, r)).collect();
+        builtin_rules().into_iter().map(|r| (r.id, r)).collect();
     for rule in user_rules {
         map.insert(rule.id, rule.clone());
     }
@@ -1246,8 +1385,7 @@ pub fn rules_map(user_rules: &[SavedRule]) -> HashMap<Uuid, SavedRule> {
 
 pub fn all_rules(user_rules: &[SavedRule]) -> Vec<SavedRule> {
     builtin_rules()
-        .iter()
-        .cloned()
+        .into_iter()
         .chain(user_rules.iter().cloned())
         .collect()
 }
@@ -1255,7 +1393,7 @@ pub fn all_rules(user_rules: &[SavedRule]) -> Vec<SavedRule> {
 /// Starter groups written on first launch so the grouping engine is visible
 /// immediately.  They are ordinary editable groups and can be deleted.
 pub fn starter_groups() -> Vec<ProcessGroup> {
-    let mut heavy = ProcessGroup::new_dynamic("资源大户");
+    let mut heavy = ProcessGroup::new_dynamic(tr("资源大户", "Resource Hogs"));
     heavy.icon = "bolt".into();
     heavy.condition = ConditionNode::group(
         Combinator::Any,
@@ -1265,7 +1403,7 @@ pub fn starter_groups() -> Vec<ProcessGroup> {
         ],
     );
 
-    let mut terminal = ProcessGroup::new_dynamic("终端与命令行");
+    let mut terminal = ProcessGroup::new_dynamic(tr("终端与命令行", "Terminals"));
     terminal.icon = "terminal".into();
     terminal.condition = ConditionNode::group(
         Combinator::Any,
@@ -1275,7 +1413,7 @@ pub fn starter_groups() -> Vec<ProcessGroup> {
         ],
     );
 
-    let mut browsers = ProcessGroup::new_dynamic("浏览器");
+    let mut browsers = ProcessGroup::new_dynamic(tr("浏览器", "Browsers"));
     browsers.icon = "globe".into();
     browsers.condition = ConditionNode::group(
         Combinator::Any,
@@ -1287,7 +1425,7 @@ pub fn starter_groups() -> Vec<ProcessGroup> {
         .collect(),
     );
 
-    let mut containers = ProcessGroup::new_dynamic("容器与虚拟化");
+    let mut containers = ProcessGroup::new_dynamic(tr("容器与虚拟化", "Containers"));
     containers.icon = "cube".into();
     containers.condition = ConditionNode::group(
         Combinator::Any,
@@ -1724,12 +1862,12 @@ pub fn describe_condition(
     let text = match &node.kind {
         NodeKind::Rule { rule } => describe_rule(rule),
         NodeKind::RuleRef { rule_id } => match rules.get(rule_id) {
-            Some(saved) => format!("规则「{}」", saved.name),
-            None => "已失效的规则引用".into(),
+            Some(saved) => tf!("规则「{}」", "rule “{}”", saved.name),
+            None => tr("已失效的规则引用", "dangling rule reference").into(),
         },
         NodeKind::GroupRef { group_id } => match groups.iter().find(|g| g.id == *group_id) {
-            Some(group) => format!("分组「{}」", group.name),
-            None => "已失效的分组引用".into(),
+            Some(group) => tf!("分组「{}」", "group “{}”", group.name),
+            None => tr("已失效的分组引用", "dangling group reference").into(),
         },
         NodeKind::Group {
             combinator,
@@ -1740,18 +1878,18 @@ pub fn describe_condition(
                 .map(|child| describe_condition(child, rules, groups))
                 .collect();
             if parts.is_empty() {
-                "空条件".into()
+                tr("空条件", "empty condition").into()
             } else {
                 let joiner = match combinator {
-                    Combinator::Any => " 或 ",
-                    Combinator::All => " 且 ",
+                    Combinator::Any => tr(" 或 ", " or "),
+                    Combinator::All => tr(" 且 ", " and "),
                 };
                 format!("({})", parts.join(joiner))
             }
         }
     };
     if node.negated {
-        format!("非 {text}")
+        tf!("非 {text}", "not {text}")
     } else {
         text
     }
@@ -1764,7 +1902,7 @@ pub fn describe_group(
 ) -> String {
     if !group.is_dynamic {
         if group.members.is_empty() {
-            return "静态分组 · 尚未添加成员".into();
+            return tr("静态分组 · 尚未添加成员", "Static group · no members yet").into();
         }
         let names: Vec<String> = group
             .members
@@ -1772,12 +1910,16 @@ pub fn describe_group(
             .take(4)
             .map(|m| m.name.clone())
             .collect();
-        let more = if group.members.len() > 4 {
-            format!(" 等 {} 项", group.members.len())
-        } else {
-            String::new()
-        };
-        return format!("静态成员 · {}{}", names.join("、"), more);
+        let separator = tr("、", ", ");
+        let listed = names.join(separator);
+        if group.members.len() > 4 {
+            return tf!(
+                "静态成员 · {listed} 等 {} 项",
+                "Static members · {listed} and {} more",
+                group.members.len()
+            );
+        }
+        return tf!("静态成员 · {listed}", "Static members · {listed}");
     }
     let rules = rules_map(user_rules);
     let mut text = describe_condition(&group.condition, &rules, all_groups);
@@ -1870,7 +2012,7 @@ impl SearchQuery {
             let regex = RegexBuilder::new(pattern)
                 .case_insensitive(true)
                 .build()
-                .map_err(|err| format!("正则表达式无效：{err}"))?;
+                .map_err(|err| tf!("正则表达式无效：{err}", "Invalid regular expression: {err}"))?;
             return Ok(Self {
                 regex: Some(regex),
                 terms: Vec::new(),
@@ -1925,30 +2067,35 @@ fn parse_term(token: &str) -> Result<Term, String> {
     let lower = token.to_lowercase();
 
     if let Some((cmp, raw)) = split_cmp(&lower, "cpu") {
-        let value: f64 = raw
-            .trim_end_matches('%')
-            .parse()
-            .map_err(|_| format!("无法解析 CPU 阈值：{token}"))?;
+        let value: f64 = raw.trim_end_matches('%').parse().map_err(|_| {
+            tf!(
+                "无法解析 CPU 阈值：{token}",
+                "Invalid CPU threshold: {token}"
+            )
+        })?;
         return Ok(Term::Cpu(cmp, value));
     }
     if let Some((cmp, raw)) = split_cmp(&lower, "mem") {
-        let bytes = parse_size(raw).ok_or_else(|| format!("无法解析内存大小：{token}"))?;
+        let bytes = parse_size(raw)
+            .ok_or_else(|| tf!("无法解析内存大小：{token}", "Invalid memory size: {token}"))?;
         return Ok(Term::Mem(cmp, bytes));
     }
     if let Some((cmp, raw)) = split_cmp(&lower, "threads") {
         let value: u32 = raw
             .parse()
-            .map_err(|_| format!("无法解析线程数：{token}"))?;
+            .map_err(|_| tf!("无法解析线程数：{token}", "Invalid thread count: {token}"))?;
         return Ok(Term::Threads(cmp, value));
     }
     if let Some((cmp, raw)) = split_cmp(&lower, "pid") {
-        let value: u32 = raw.parse().map_err(|_| format!("无法解析 PID：{token}"))?;
+        let value: u32 = raw
+            .parse()
+            .map_err(|_| tf!("无法解析 PID：{token}", "Invalid PID: {token}"))?;
         return Ok(Term::Pid(cmp, value));
     }
     if let Some((cmp, raw)) = split_cmp(&lower, "nice") {
         let value: i32 = raw
             .parse()
-            .map_err(|_| format!("无法解析 nice 值：{token}"))?;
+            .map_err(|_| tf!("无法解析 nice 值：{token}", "Invalid nice value: {token}"))?;
         return Ok(Term::Nice(cmp, value));
     }
     if let Some(raw) = lower
@@ -1967,18 +2114,21 @@ fn parse_term(token: &str) -> Result<Term, String> {
         return Ok(Term::CmdSub(raw.to_string()));
     }
     if let Some(raw) = lower.strip_prefix("kind:") {
-        let kind = ProcessKind::from_id(raw).ok_or_else(|| format!("未知进程类型：{raw}"))?;
+        let kind = ProcessKind::from_id(raw)
+            .ok_or_else(|| tf!("未知进程类型：{raw}", "Unknown process kind: {raw}"))?;
         return Ok(Term::Kind(kind));
     }
     if let Some(raw) = lower.strip_prefix("state:") {
         let ch = raw
             .chars()
             .next()
-            .ok_or_else(|| "缺少进程状态".to_string())?;
+            .ok_or_else(|| tr("缺少进程状态", "Missing process state").to_string())?;
         return Ok(Term::State(ch.to_ascii_uppercase()));
     }
     if let Some(raw) = lower.strip_prefix("pid:") {
-        let value: u32 = raw.parse().map_err(|_| format!("无法解析 PID：{token}"))?;
+        let value: u32 = raw
+            .parse()
+            .map_err(|_| tf!("无法解析 PID：{token}", "Invalid PID: {token}"))?;
         return Ok(Term::Pid(Cmp::Eq, value));
     }
     Ok(Term::Text(lower))

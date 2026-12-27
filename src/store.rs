@@ -10,7 +10,9 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::i18n;
 use crate::model::{ProcessGroup, SavedRule, starter_groups};
+use crate::tf;
 
 const STATE_VERSION: u32 = 1;
 
@@ -64,17 +66,17 @@ pub fn load_state() -> (Vec<ProcessGroup>, Vec<SavedRule>) {
         return (starter_groups(), Vec::new());
     }
     match fs::read_to_string(&path)
-        .with_context(|| format!("读取 {}", path.display()))
+        .with_context(|| tf!("读取 {}", "Reading {}", path.display()))
         .and_then(|text| {
             serde_json::from_str::<PersistedState>(&text)
-                .with_context(|| format!("解析 {}", path.display()))
+                .with_context(|| tf!("解析 {}", "Parsing {}", path.display()))
         }) {
         Ok(state) => {
             let state = sanitize_state(state);
             (state.groups, state.saved_rules)
         }
         Err(err) => {
-            log::error!("无法加载分组配置，已使用空配置：{err:#}");
+            log::error!("Failed to load group configuration, starting empty: {err:#}");
             (Vec::new(), Vec::new())
         }
     }
@@ -104,7 +106,13 @@ fn sanitize_state(mut state: PersistedState) -> PersistedState {
 
 pub fn save_state(groups: &[ProcessGroup], saved_rules: &[SavedRule]) -> Result<()> {
     let dir = config_dir();
-    fs::create_dir_all(&dir).with_context(|| format!("创建配置目录 {}", dir.display()))?;
+    fs::create_dir_all(&dir).with_context(|| {
+        tf!(
+            "创建配置目录 {}",
+            "Creating config directory {}",
+            dir.display()
+        )
+    })?;
     let state = PersistedState {
         version: STATE_VERSION,
         groups: groups.to_vec(),
@@ -117,11 +125,14 @@ pub fn save_state(groups: &[ProcessGroup], saved_rules: &[SavedRule]) -> Result<
             })
             .collect(),
     };
-    let json = serde_json::to_string_pretty(&state).context("序列化分组配置")?;
+    let json = serde_json::to_string_pretty(&state).context(i18n::tr(
+        "序列化分组配置",
+        "Serializing group configuration",
+    ))?;
     let path = state_path();
     let tmp = dir.join("groups.json.tmp");
-    fs::write(&tmp, json).with_context(|| format!("写入 {}", tmp.display()))?;
-    fs::rename(&tmp, &path).with_context(|| format!("替换 {}", path.display()))?;
+    fs::write(&tmp, json).with_context(|| tf!("写入 {}", "Writing {}", tmp.display()))?;
+    fs::rename(&tmp, &path).with_context(|| tf!("替换 {}", "Replacing {}", path.display()))?;
     Ok(())
 }
 

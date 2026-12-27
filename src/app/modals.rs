@@ -9,6 +9,8 @@ use gpui::{
 };
 use uuid::Uuid;
 
+use crate::tf;
+
 use super::*;
 
 impl TuxLensApp {
@@ -45,8 +47,13 @@ impl TuxLensApp {
         let Some(process) = self.find_process(pid).cloned() else {
             return;
         };
-        let mut group =
-            ProcessGroup::new_dynamic(format!("{} 分组", truncate_chars(process.name.trim(), 14)));
+        let trimmed_name = truncate_chars(process.name.trim(), 14);
+        let group_name = if i18n::is_zh() {
+            format!("{trimmed_name} 分组")
+        } else {
+            format!("{trimmed_name} group")
+        };
+        let mut group = ProcessGroup::new_dynamic(group_name);
         group.icon = "star".into();
         group.condition = ConditionNode::group(
             Combinator::Any,
@@ -74,7 +81,10 @@ impl TuxLensApp {
         };
         let name_input = build_text_input(
             cx,
-            "给分组起个名字，例如：我的开发工具",
+            i18n::tr(
+                "给分组起个名字，例如：我的开发工具",
+                "Name this group, e.g. My Dev Tools",
+            ),
             initial_name.clone(),
             InputBinding::EditorName,
             InputSubmit::SaveGroup,
@@ -143,11 +153,17 @@ impl TuxLensApp {
             Ok(()) => {
                 self.selection = Selection::Group(id);
                 self.view = MainView::List;
-                self.show_toast(format!("已保存分组「{saved_name}」"), theme::accent());
+                self.show_toast(
+                    tf!("已保存分组「{saved_name}」", "Saved group “{saved_name}”"),
+                    theme::accent(),
+                );
             }
             Err(err) => {
-                log::error!("保存分组失败：{err:#}");
-                self.show_toast(format!("保存失败：{err:#}"), theme::danger());
+                log::error!("Failed to save groups: {err:#}");
+                self.show_toast(
+                    tf!("保存失败：{err:#}", "Save failed: {err:#}"),
+                    theme::danger(),
+                );
             }
         }
         self.rebuild_view();
@@ -184,8 +200,14 @@ impl TuxLensApp {
             self.selection = Selection::All;
         }
         match store::save_state(&self.groups, &self.saved_rules) {
-            Ok(()) => self.show_toast(format!("已删除分组「{name}」"), theme::text_dim()),
-            Err(err) => self.show_toast(format!("保存失败：{err:#}"), theme::danger()),
+            Ok(()) => self.show_toast(
+                tf!("已删除分组「{name}」", "Deleted group “{name}”"),
+                theme::text_dim(),
+            ),
+            Err(err) => self.show_toast(
+                tf!("保存失败：{err:#}", "Save failed: {err:#}"),
+                theme::danger(),
+            ),
         }
         self.rebuild_view();
         window.focus(&self.root_focus, cx);
@@ -208,17 +230,15 @@ impl TuxLensApp {
         let added = group.add_process(&process);
         if added {
             let _ = store::save_state(&self.groups, &self.saved_rules);
+            let short_name = truncate_chars(&process.name, 18);
             self.show_toast(
-                format!(
-                    "已将 {} 加入「{}」",
-                    truncate_chars(&process.name, 18),
-                    name
-                ),
+                tf!("已将 {} 加入「{}」", "Added {} to “{}”", short_name, name),
                 theme::accent(),
             );
         } else {
+            let short_name = truncate_chars(&process.name, 18);
             self.show_toast(
-                format!("{} 已在「{}」中", truncate_chars(&process.name, 18), name),
+                tf!("{} 已在「{}」中", "{} is already in “{}”", short_name, name),
                 theme::text_dim(),
             );
         }
@@ -461,7 +481,7 @@ impl TuxLensApp {
         };
         let name_input = build_text_input(
             cx,
-            "规则名称，例如：我的浏览器",
+            i18n::tr("规则名称，例如：我的浏览器", "Rule name, e.g. My Browsers"),
             name.clone(),
             InputBinding::RuleEditorName,
             InputSubmit::SaveRuleEditor,
@@ -512,21 +532,28 @@ impl TuxLensApp {
     fn validate_rule_editor(editor: &RuleEditorState) -> Result<(), String> {
         let rule = &editor.rule;
         if rule.is_vacuous() {
-            return Err("请填写规则的匹配值".into());
+            return Err(i18n::tr("请填写规则的匹配值", "Enter a match value for this rule").into());
         }
         let value = rule.value.trim();
         match rule.kind {
             RuleKind::Uid | RuleKind::ThreadsAtLeast => {
-                value
-                    .parse::<u32>()
-                    .map_err(|_| "请输入有效的非负整数".to_string())?;
+                value.parse::<u32>().map_err(|_| {
+                    i18n::tr("请输入有效的非负整数", "Enter a valid non-negative integer")
+                        .to_string()
+                })?;
             }
             RuleKind::CpuAtLeast | RuleKind::MemAtLeastMb => {
-                let parsed: f64 = value
-                    .parse()
-                    .map_err(|_| "请输入有效的数字，例如 5 或 512".to_string())?;
+                let parsed: f64 = value.parse().map_err(|_| {
+                    i18n::tr(
+                        "请输入有效的数字，例如 5 或 512",
+                        "Enter a valid number, e.g. 5 or 512",
+                    )
+                    .to_string()
+                })?;
                 if parsed < 0.0 || !parsed.is_finite() {
-                    return Err("数值必须大于等于 0".into());
+                    return Err(
+                        i18n::tr("数值必须大于等于 0", "The value must be 0 or greater").into(),
+                    );
                 }
             }
             _ => {}
@@ -566,13 +593,19 @@ impl TuxLensApp {
         match store::save_state(&self.groups, &self.saved_rules) {
             Ok(()) => self.show_toast(
                 if is_new {
-                    format!("已保存规则「{name}」")
+                    tf!("已保存规则「{name}」", "Saved rule “{name}”")
                 } else {
-                    format!("已更新规则「{name}」，所有引用已同步")
+                    tf!(
+                        "已更新规则「{name}」，所有引用已同步",
+                        "Updated rule “{name}”; all references synced"
+                    )
                 },
                 theme::accent(),
             ),
-            Err(err) => self.show_toast(format!("保存失败：{err:#}"), theme::danger()),
+            Err(err) => self.show_toast(
+                tf!("保存失败：{err:#}", "Save failed: {err:#}"),
+                theme::danger(),
+            ),
         }
         self.rebuild_view();
         self.modal = Modal::RuleLibrary(RuleLibraryState {
@@ -627,7 +660,10 @@ impl TuxLensApp {
         let references = self.rule_reference_count(rule_id);
         if references > 0 {
             self.show_toast(
-                format!("该规则正被 {references} 个分组引用，请先移除引用再删除"),
+                tf!(
+                    "该规则正被 {references} 个分组引用，请先移除引用再删除",
+                    "This rule is still used by {references} group(s); remove those references first"
+                ),
                 theme::warning(),
             );
             cx.notify();
@@ -641,12 +677,124 @@ impl TuxLensApp {
             .unwrap_or_default();
         self.saved_rules.retain(|r| r.id != rule_id);
         if let Err(err) = store::save_state(&self.groups, &self.saved_rules) {
-            self.show_toast(format!("保存失败：{err:#}"), theme::danger());
+            self.show_toast(
+                tf!("保存失败：{err:#}", "Save failed: {err:#}"),
+                theme::danger(),
+            );
         } else {
-            self.show_toast(format!("已删除规则「{name}」"), theme::text_dim());
+            self.show_toast(
+                tf!("已删除规则「{name}」", "Deleted rule “{name}”"),
+                theme::text_dim(),
+            );
         }
         self.rebuild_view();
         cx.notify();
+    }
+
+    // =======================================================================
+    // Language switch
+    // =======================================================================
+
+    /// Called from `TuxLensApp::render` after the settings controller changed
+    /// the global UI language. Inputs keep their content but get translated
+    /// placeholders; an open picker is rebuilt in place so its title, options
+    /// and badges switch language without discarding the editor underneath.
+    pub(super) fn refresh_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ui_language = i18n::language();
+        self.toast = None;
+        let search_placeholder =
+            i18n::tr("搜索进程，或 cpu>5 mem>500MB", "Search, or cpu>5 mem>500MB");
+        self.search_input.update(cx, |input, cx| {
+            input.set_placeholder(search_placeholder, cx)
+        });
+
+        match &mut self.modal {
+            Modal::GroupEditor(editor) => {
+                editor.notice = None;
+                editor.name_input.update(cx, |input, cx| {
+                    input.set_placeholder(
+                        i18n::tr(
+                            "给分组起个名字，例如：我的开发工具",
+                            "Name this group, e.g. My Dev Tools",
+                        ),
+                        cx,
+                    )
+                });
+                if let Some(input) = &editor.candidate_input {
+                    input.update(cx, |input, cx| {
+                        input.set_placeholder(
+                            i18n::tr("搜索进程名称或路径…", "Search process name or path…"),
+                            cx,
+                        )
+                    });
+                }
+                for (node_id, input) in &editor.value_inputs {
+                    let placeholder = editor
+                        .condition
+                        .find(*node_id)
+                        .and_then(|node| match &node.kind {
+                            NodeKind::Rule { rule } => Some(rule.kind.placeholder()),
+                            _ => None,
+                        })
+                        .filter(|placeholder| !placeholder.is_empty())
+                        .unwrap_or(i18n::tr("填写匹配值…", "Enter a match value…"));
+                    input.update(cx, |input, cx| input.set_placeholder(placeholder, cx));
+                }
+            }
+            Modal::RuleEditor(editor) => {
+                editor.notice = None;
+                editor.name_input.update(cx, |input, cx| {
+                    input.set_placeholder(
+                        i18n::tr("规则名称，例如：我的浏览器", "Rule name, e.g. My Browsers"),
+                        cx,
+                    )
+                });
+                if let Some(input) = &editor.value_input {
+                    let placeholder = editor.rule.kind.placeholder();
+                    let placeholder = if placeholder.is_empty() {
+                        i18n::tr("填写匹配值…", "Enter a match value…")
+                    } else {
+                        placeholder
+                    };
+                    input.update(cx, |input, cx| input.set_placeholder(placeholder, cx));
+                }
+            }
+            Modal::RuleLibrary(_) | Modal::ConfirmDeleteGroup { .. } | Modal::None => {}
+        }
+
+        let Some(action) = self.picker.as_ref().map(|picker| picker.action.clone()) else {
+            return;
+        };
+        let old_search = self
+            .picker
+            .as_ref()
+            .map(|picker| picker.search.clone())
+            .unwrap_or_default();
+        self.picker = None;
+        match action {
+            PickerAction::NodeRuleKind(node_id) => {
+                self.open_editor_kind_picker(node_id, window, cx)
+            }
+            PickerAction::NodeRuleRef(node_id) => self.open_rule_ref_picker(node_id, window, cx),
+            PickerAction::NodeNewRuleRef(parent_id) => {
+                self.open_new_rule_ref_picker(parent_id, window, cx)
+            }
+            PickerAction::NodeGroupRef(node_id) => self.open_group_ref_picker(node_id, window, cx),
+            PickerAction::NodeNewGroupRef(parent_id) => {
+                self.open_new_group_ref_picker(parent_id, window, cx)
+            }
+            PickerAction::NodeChoice(node_id) => self.open_choice_picker(node_id, window, cx),
+            PickerAction::RuleEditorKind => self.open_rule_editor_kind_picker(window, cx),
+            PickerAction::GroupIcon => self.open_icon_picker(window, cx),
+        }
+        if let Some(picker) = &mut self.picker {
+            if !old_search.is_empty() {
+                picker.search = old_search.clone();
+                picker.search_input.update(cx, |input, cx| {
+                    input.set_content(old_search, window, cx);
+                });
+            }
+        }
     }
 
     // =======================================================================
@@ -664,7 +812,7 @@ impl TuxLensApp {
     ) {
         let search_input = build_text_input(
             cx,
-            "筛选选项…",
+            i18n::tr("筛选选项…", "Filter options…"),
             "",
             InputBinding::PickerSearch,
             InputSubmit::None,
@@ -722,7 +870,7 @@ impl TuxLensApp {
             _ => None,
         };
         self.open_picker(
-            "选择条件类型",
+            i18n::tr("选择条件类型", "Choose condition type"),
             PickerAction::NodeRuleKind(node_id),
             Self::kind_options(),
             selected,
@@ -739,7 +887,7 @@ impl TuxLensApp {
                     SavedRuleContent::Rule { rule } => describe_rule(rule),
                     SavedRuleContent::Condition { .. } => {
                         if rule.detail.is_empty() {
-                            "组合条件（只读）".into()
+                            i18n::tr("组合条件（只读）", "Composite condition (read-only)").into()
                         } else {
                             rule.detail.clone()
                         }
@@ -756,7 +904,14 @@ impl TuxLensApp {
                     } else {
                         theme::accent()
                     },
-                    badge: Some(if is_builtin { "内置" } else { "自定义" }.into()),
+                    badge: Some(
+                        if is_builtin {
+                            i18n::tr("内置", "Built-in")
+                        } else {
+                            i18n::tr("自定义", "Custom")
+                        }
+                        .into(),
+                    ),
                 }
             })
             .collect()
@@ -776,7 +931,7 @@ impl TuxLensApp {
             _ => None,
         };
         self.open_picker(
-            "引用规则库",
+            i18n::tr("引用规则库", "Reference a library rule"),
             PickerAction::NodeRuleRef(node_id),
             self.rule_ref_options(),
             selected,
@@ -792,7 +947,7 @@ impl TuxLensApp {
         cx: &mut Context<Self>,
     ) {
         self.open_picker(
-            "添加规则库引用",
+            i18n::tr("添加规则库引用", "Add library rule reference"),
             PickerAction::NodeNewRuleRef(parent_id),
             self.rule_ref_options(),
             None,
@@ -815,17 +970,30 @@ impl TuxLensApp {
                     .get(&group.id)
                     .map(|s| s.len())
                     .unwrap_or(0);
+                let summary =
+                    truncate_chars(&describe_group(group, &self.saved_rules, &self.groups), 48);
+                let subtitle = if i18n::is_zh() {
+                    format!("{summary} · 当前 {count} 个进程")
+                } else {
+                    format!(
+                        "{summary} · currently {count} {}",
+                        i18n::plural(count, "process", "processes")
+                    )
+                };
                 PickerOption {
                     id: group.id.to_string(),
                     title: group.name.clone(),
-                    subtitle: format!(
-                        "{} · 当前 {} 个进程",
-                        truncate_chars(&describe_group(group, &self.saved_rules, &self.groups), 48),
-                        count
-                    ),
+                    subtitle,
                     icon: group.icon.clone(),
                     color: theme::group_icon_color(&group.icon),
-                    badge: Some(if group.is_dynamic { "动态" } else { "静态" }.into()),
+                    badge: Some(
+                        if group.is_dynamic {
+                            i18n::tr("动态", "Dynamic")
+                        } else {
+                            i18n::tr("静态", "Static")
+                        }
+                        .into(),
+                    ),
                 }
             })
             .collect()
@@ -852,14 +1020,17 @@ impl TuxLensApp {
         let options = self.group_ref_options();
         if options.is_empty() {
             self.show_toast(
-                "还没有其它分组可供引用，请先创建另一个分组",
+                i18n::tr(
+                    "还没有其它分组可供引用，请先创建另一个分组",
+                    "No other groups to reference yet — create another group first",
+                ),
                 theme::warning(),
             );
             cx.notify();
             return;
         }
         self.open_picker(
-            "引用另一个分组",
+            i18n::tr("引用另一个分组", "Reference another group"),
             PickerAction::NodeGroupRef(node_id),
             options,
             selected,
@@ -877,14 +1048,17 @@ impl TuxLensApp {
         let options = self.group_ref_options();
         if options.is_empty() {
             self.show_toast(
-                "还没有其它分组可供引用，请先创建另一个分组",
+                i18n::tr(
+                    "还没有其它分组可供引用，请先创建另一个分组",
+                    "No other groups to reference yet — create another group first",
+                ),
                 theme::warning(),
             );
             cx.notify();
             return;
         }
         self.open_picker(
-            "添加分组引用",
+            i18n::tr("添加分组引用", "Add group reference"),
             PickerAction::NodeNewGroupRef(parent_id),
             options,
             None,
@@ -912,15 +1086,16 @@ impl TuxLensApp {
             .iter()
             .map(|choice| PickerOption {
                 id: choice.value.to_string(),
-                title: choice.label.to_string(),
+                title: choice.label().to_string(),
                 subtitle: format!("{} = {}", kind.title(), choice.value),
                 icon: "check".into(),
                 color: theme::accent(),
                 badge: None,
             })
             .collect();
+        let title = kind.title();
         self.open_picker(
-            format!("选择{}", kind.title()),
+            tf!("选择{title}", "Choose {title}"),
             PickerAction::NodeChoice(node_id),
             options,
             selected,
@@ -935,7 +1110,7 @@ impl TuxLensApp {
             _ => None,
         };
         self.open_picker(
-            "选择条件类型",
+            i18n::tr("选择条件类型", "Choose condition type"),
             PickerAction::RuleEditorKind,
             Self::kind_options(),
             selected,
@@ -954,14 +1129,14 @@ impl TuxLensApp {
             .map(|icon| PickerOption {
                 id: icon.to_string(),
                 title: group_icon_label(icon).to_string(),
-                subtitle: format!("分组图标 · {icon}"),
+                subtitle: tf!("分组图标 · {icon}", "Group icon · {icon}"),
                 icon: icon.to_string(),
                 color: theme::group_icon_color(icon),
                 badge: None,
             })
             .collect();
         self.open_picker(
-            "选择分组图标",
+            i18n::tr("选择分组图标", "Choose group icon"),
             PickerAction::GroupIcon,
             options,
             selected,
@@ -1058,7 +1233,7 @@ impl TuxLensApp {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x03070bd9))
+            .bg(theme::overlay())
             .child(
                 card.w(px(width.min(vw - 32.0)))
                     .flex()
@@ -1111,16 +1286,19 @@ impl TuxLensApp {
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme::text())
                             .child(if is_new {
-                                "新建分组"
+                                i18n::tr("新建分组", "New Group")
                             } else {
-                                "编辑分组"
+                                i18n::tr("编辑分组", "Edit Group")
                             }),
                     )
                     .child(
                         div()
                             .text_size(px(11.))
                             .text_color(theme::text_muted())
-                            .child("组合条件、嵌套条件组、规则库引用与分组引用都会实时求值"),
+                            .child(i18n::tr(
+                                "组合条件、嵌套条件组、规则库引用与分组引用都会实时求值",
+                                "Combined rules, nested groups, rule references and group references evaluate live",
+                            )),
                     ),
             )
             .child(
@@ -1140,7 +1318,7 @@ impl TuxLensApp {
                             .text_size(px(11.))
                             .font_family(theme::FONT_MONO)
                             .text_color(theme::accent_hi())
-                            .child(format!("命中 {} 个进程", editor.preview_count)),
+                            .child(hit_count(editor.preview_count)),
                     ),
             )
             .child(
@@ -1227,8 +1405,16 @@ impl TuxLensApp {
             .bg(theme::surface())
             .border_1()
             .border_color(theme::border())
-            .child(type_tab(true, "动态规则", "sparkles"))
-            .child(type_tab(false, "静态成员", "cube"));
+            .child(type_tab(
+                true,
+                i18n::tr("动态规则", "Dynamic rules"),
+                "sparkles",
+            ))
+            .child(type_tab(
+                false,
+                i18n::tr("静态成员", "Static members"),
+                "cube",
+            ));
 
         let top_row = div()
             .flex()
@@ -1286,13 +1472,24 @@ impl TuxLensApp {
         };
         let preview_names = if editor.preview_names.is_empty() {
             if editor.is_dynamic {
-                "当前条件不会匹配任何进程。添加条件、填写匹配值，或改为更宽松的组合方式。"
-                    .to_string()
+                i18n::tr(
+                    "当前条件不会匹配任何进程。添加条件、填写匹配值，或改为更宽松的组合方式。",
+                    "The current conditions match no processes. Add a rule, fill in a value, or combine them more loosely.",
+                )
+                .to_string()
             } else {
-                "尚未选择任何成员。在上方列表中勾选进程，成员会按可执行路径固定下来。".to_string()
+                i18n::tr(
+                    "尚未选择任何成员。在上方列表中勾选进程，成员会按可执行路径固定下来。",
+                    "No members selected yet. Tick processes in the list above; members are pinned by executable path.",
+                )
+                .to_string()
             }
         } else {
-            format!("例如：{}", editor.preview_names.join("、"))
+            tf!(
+                "例如：{}",
+                "e.g. {}",
+                editor.preview_names.join(i18n::tr("、", ", "))
+            )
         };
         let summary_row = div()
             .flex()
@@ -1317,7 +1514,7 @@ impl TuxLensApp {
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::text())
-                            .child("包含子进程"),
+                            .child(i18n::tr("包含子进程", "Include child processes")),
                     ),
             )
             .child(
@@ -1326,7 +1523,10 @@ impl TuxLensApp {
                     .text_size(px(10.5))
                     .line_height(px(16.))
                     .text_color(theme::text_muted())
-                    .child("匹配到的进程，其所有后代（子进程、孙进程…）也计入本组；显式“非”条件可硬排除。"),
+                    .child(i18n::tr(
+                        "匹配到的进程，其所有后代（子进程、孙进程…）也计入本组；显式“非”条件可硬排除。",
+                        "Every descendant of a matched process (children, grandchildren…) is included; explicit “NOT” conditions can still exclude processes.",
+                    )),
             );
 
         let preview_box = div()
@@ -1349,14 +1549,14 @@ impl TuxLensApp {
                             .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text())
-                            .child("实时预览"),
+                            .child(i18n::tr("实时预览", "Live Preview")),
                     )
                     .child(
                         div()
                             .text_size(px(12.))
                             .font_family(theme::FONT_MONO)
                             .text_color(preview_color)
-                            .child(format!("命中 {} 个进程", editor.preview_count)),
+                            .child(hit_count(editor.preview_count)),
                     )
                     .child(div().flex_1())
                     .child(
@@ -1364,9 +1564,15 @@ impl TuxLensApp {
                             .text_size(px(10.5))
                             .text_color(theme::text_muted())
                             .child(if editor.is_dynamic {
-                                "条件或进程变化时自动重算"
+                                i18n::tr(
+                                    "条件或进程变化时自动重算",
+                                    "Recalculated as conditions or processes change",
+                                )
                             } else {
-                                "按成员的可执行路径匹配"
+                                i18n::tr(
+                                    "按成员的可执行路径匹配",
+                                    "Matched by each member's executable path",
+                                )
                             }),
                     ),
             )
@@ -1403,9 +1609,15 @@ impl TuxLensApp {
                         .text_size(px(11.))
                         .text_color(theme::text_muted())
                         .child(if editor.is_dynamic {
-                            "动态分组 · 条件树支持任意嵌套与取反"
+                            i18n::tr(
+                                "动态分组 · 条件树支持任意嵌套与取反",
+                                "Dynamic group · arbitrarily nested and negated condition tree",
+                            )
                         } else {
-                            "静态分组 · 成员按可执行路径固定"
+                            i18n::tr(
+                                "静态分组 · 成员按可执行路径固定",
+                                "Static group · members pinned by executable path",
+                            )
                         }),
                 )
         };
@@ -1446,7 +1658,7 @@ impl TuxLensApp {
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
                                 )
-                                .child("取消"),
+                                .child(i18n::tr("取消", "Cancel")),
                         )
                         .child(
                             div()
@@ -1462,16 +1674,16 @@ impl TuxLensApp {
                                 .cursor_pointer()
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::bg())
+                                .text_color(theme::on_accent())
                                 .hover(|style| style.bg(theme::accent_hi()))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.save_group_editor(window, cx)
                                 }))
-                                .child(icon("check", 14., theme::bg()))
+                                .child(icon("check", 14., theme::on_accent()))
                                 .child(if is_new {
-                                    "创建分组"
+                                    i18n::tr("创建分组", "Create Group")
                                 } else {
-                                    "保存修改"
+                                    i18n::tr("保存修改", "Save Changes")
                                 }),
                         ),
                 );
@@ -1572,8 +1784,16 @@ impl TuxLensApp {
                             .bg(theme::input())
                             .border_1()
                             .border_color(theme::border_soft())
-                            .child(tab(Combinator::Any, "满足任一", "OR"))
-                            .child(tab(Combinator::All, "满足全部", "AND")),
+                            .child(tab(
+                                Combinator::Any,
+                                i18n::tr("满足任一", "Match any"),
+                                "OR",
+                            ))
+                            .child(tab(
+                                Combinator::All,
+                                i18n::tr("满足全部", "Match all"),
+                                "AND",
+                            )),
                     )
                     .child(
                         div()
@@ -1607,7 +1827,7 @@ impl TuxLensApp {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.toggle_editor_negation(node_id, cx)
                             }))
-                            .child("非")
+                            .child(i18n::tr("非", "NOT"))
                             .child(
                                 div()
                                     .text_size(px(10.))
@@ -1616,7 +1836,7 @@ impl TuxLensApp {
                                     } else {
                                         theme::text_faint()
                                     })
-                                    .child("取反"),
+                                    .child(i18n::tr("取反", "negate")),
                             ),
                     )
                     .child(div().flex_1());
@@ -1642,68 +1862,72 @@ impl TuxLensApp {
                         .child(label)
                 };
 
-                header = header
-                    .child(
-                        text_button(eid("add-rule", node_id), "plus", "条件", theme::text_dim())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.add_editor_condition(node_id, cx)
-                            })),
-                    )
-                    .when(depth < 4, |el| {
-                        el.child(
+                header =
+                    header
+                        .child(
                             text_button(
-                                eid("add-group", node_id),
-                                "layers",
-                                "条件组",
-                                theme::text_dim(),
-                            )
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.add_editor_group(node_id, cx)
-                                }),
-                            ),
-                        )
-                    })
-                    .when(!is_root, |el| {
-                        el.child(
-                            text_button(
-                                eid("group-ref", node_id),
-                                "book",
-                                "引用分组",
+                                eid("add-rule", node_id),
+                                "plus",
+                                i18n::tr("条件", "Rule"),
                                 theme::text_dim(),
                             )
                             .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.open_new_group_ref_picker(node_id, window, cx)
-                                },
+                                move |this, _, _, cx| this.add_editor_condition(node_id, cx),
                             )),
                         )
-                    })
-                    .when(!is_root, |el| {
-                        el.child(
-                            div()
-                                .id(eid("remove-node", node_id))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .w(px(27.))
-                                .h(px(27.))
-                                .rounded(px(7.))
-                                .cursor_pointer()
-                                .hover(|style| style.bg(theme::danger().opacity(0.14)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.remove_editor_node(node_id, cx)
-                                }))
-                                .child(icon("trash", 13., theme::text_muted())),
-                        )
-                    });
+                        .when(depth < 4, |el| {
+                            el.child(
+                                text_button(
+                                    eid("add-group", node_id),
+                                    "layers",
+                                    i18n::tr("条件组", "Group"),
+                                    theme::text_dim(),
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| this.add_editor_group(node_id, cx),
+                                )),
+                            )
+                        })
+                        .when(!is_root, |el| {
+                            el.child(
+                                text_button(
+                                    eid("group-ref", node_id),
+                                    "book",
+                                    i18n::tr("引用分组", "Group ref"),
+                                    theme::text_dim(),
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.open_new_group_ref_picker(node_id, window, cx)
+                                    },
+                                )),
+                            )
+                        })
+                        .when(!is_root, |el| {
+                            el.child(
+                                div()
+                                    .id(eid("remove-node", node_id))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(27.))
+                                    .h(px(27.))
+                                    .rounded(px(7.))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(theme::danger().opacity(0.14)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_editor_node(node_id, cx)
+                                    }))
+                                    .child(icon("trash", 13., theme::text_muted())),
+                            )
+                        });
 
                 if is_root {
                     header = header.child(
                         text_button(
                             eid("add-rule-ref", node_id),
                             "book",
-                            "引用规则",
+                            i18n::tr("引用规则", "Rule ref"),
                             theme::text_dim(),
                         )
                         .on_click(cx.listener(
@@ -1733,7 +1957,10 @@ impl TuxLensApp {
                                 div()
                                     .text_size(px(12.))
                                     .text_color(theme::text_muted())
-                                    .child("这个条件组还是空的"),
+                                    .child(i18n::tr(
+                                        "这个条件组还是空的",
+                                        "This condition group is empty",
+                                    )),
                             )
                             .child(
                                 div()
@@ -1743,7 +1970,7 @@ impl TuxLensApp {
                                     .child(primary_small_button(
                                         "add-empty-rule",
                                         "plus",
-                                        "添加条件",
+                                        i18n::tr("添加条件", "Add Rule"),
                                         cx.listener(move |this, _, _, cx| {
                                             this.add_editor_condition(node_id, cx)
                                         }),
@@ -1751,7 +1978,7 @@ impl TuxLensApp {
                                     .child(ghost_small_button(
                                         "add-empty-ref",
                                         "book",
-                                        "引用规则库",
+                                        i18n::tr("引用规则库", "Reference Rule"),
                                         cx.listener(move |this, _, window, cx| {
                                             this.open_new_rule_ref_picker(node_id, window, cx)
                                         }),
@@ -1786,9 +2013,15 @@ impl TuxLensApp {
                             .text_color(theme::warning().opacity(0.9))
                             .child(icon("alert", 12., theme::warning()))
                             .child(if *combinator == Combinator::All {
-                                "取反的“满足全部”组：不满足内部条件的进程会被硬排除，优先于包含子进程。"
+                                i18n::tr(
+                                    "取反的“满足全部”组：不满足内部条件的进程会被硬排除，优先于包含子进程。",
+                                    "Negated “Match all” group: processes failing its conditions are hard-excluded, taking precedence over include-children.",
+                                )
                             } else {
-                                "取反组：不满足内部条件的进程才会计入；作为“全部”的子条件时会硬排除。"
+                                i18n::tr(
+                                    "取反组：不满足内部条件的进程才会计入；作为“全部”的子条件时会硬排除。",
+                                    "Negated group: only processes failing its conditions are included; as a child of “Match all” they become hard exclusions.",
+                                )
                             }),
                     );
                 }
@@ -1827,12 +2060,16 @@ impl TuxLensApp {
                     theme::accent()
                 };
                 let subtitle = match saved {
-                    None => "已失效的规则引用（不参与匹配）".to_string(),
+                    None => i18n::tr(
+                        "已失效的规则引用（不参与匹配）",
+                        "Dangling rule reference (ignored)",
+                    )
+                    .to_string(),
                     Some(rule) => match &rule.content {
                         SavedRuleContent::Rule { rule } => describe_rule(rule),
                         SavedRuleContent::Condition { .. } => {
                             if rule.detail.is_empty() {
-                                "组合条件".into()
+                                i18n::tr("组合条件", "Composite condition").into()
                             } else {
                                 truncate_chars(&rule.detail, 44)
                             }
@@ -1871,12 +2108,16 @@ impl TuxLensApp {
                                     .gap(px(5.))
                                     .text_size(px(9.5))
                                     .text_color(theme::text_muted())
-                                    .child("引用规则库")
+                                    .child(i18n::tr("引用规则库", "Library rule"))
                                     .when(saved.map(|r| r.is_builtin).unwrap_or(false), |el| {
                                         el.child(icon("lock", 9., theme::text_faint()))
                                     })
                                     .when(saved.is_none(), |el| {
-                                        el.child(div().text_color(theme::danger()).child("失效"))
+                                        el.child(
+                                            div()
+                                                .text_color(theme::danger())
+                                                .child(i18n::tr("失效", "Dangling")),
+                                        )
                                     }),
                             )
                             .child(
@@ -1889,11 +2130,9 @@ impl TuxLensApp {
                                     } else {
                                         theme::danger()
                                     })
-                                    .child(
-                                        saved
-                                            .map(|r| r.name.clone())
-                                            .unwrap_or_else(|| "未知规则".into()),
-                                    ),
+                                    .child(saved.map(|r| r.name.clone()).unwrap_or_else(|| {
+                                        i18n::tr("未知规则", "Unknown rule").into()
+                                    })),
                             )
                             .child(
                                 div()
@@ -1918,7 +2157,7 @@ impl TuxLensApp {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_rule_ref_picker(node_id, window, cx)
                             }))
-                            .child("更换"),
+                            .child(i18n::tr("更换", "Change")),
                     )
                     .child(delete_node_button(node_id, cx));
                 row.into_any_element()
@@ -1965,7 +2204,10 @@ impl TuxLensApp {
                                 div()
                                     .text_size(px(9.5))
                                     .text_color(theme::text_muted())
-                                    .child("引用分组 · 成员实时同步"),
+                                    .child(i18n::tr(
+                                        "引用分组 · 成员实时同步",
+                                        "Group reference · members stay in sync",
+                                    )),
                             )
                             .child(
                                 div()
@@ -1977,11 +2219,9 @@ impl TuxLensApp {
                                     } else {
                                         theme::danger()
                                     })
-                                    .child(
-                                        group
-                                            .map(|g| g.name.clone())
-                                            .unwrap_or_else(|| "已删除的分组".into()),
-                                    ),
+                                    .child(group.map(|g| g.name.clone()).unwrap_or_else(|| {
+                                        i18n::tr("已删除的分组", "Deleted group").into()
+                                    })),
                             )
                             .child(
                                 div()
@@ -1993,7 +2233,11 @@ impl TuxLensApp {
                                             &describe_group(g, &self.saved_rules, &self.groups),
                                             46,
                                         ),
-                                        None => "引用失效，不参与匹配".into(),
+                                        None => i18n::tr(
+                                            "引用失效，不参与匹配",
+                                            "Dangling reference; ignored",
+                                        )
+                                        .into(),
                                     }),
                             ),
                     )
@@ -2012,7 +2256,7 @@ impl TuxLensApp {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_group_ref_picker(node_id, window, cx)
                             }))
-                            .child("更换"),
+                            .child(i18n::tr("更换", "Change")),
                     )
                     .child(delete_node_button(node_id, cx));
                 row.into_any_element()
@@ -2050,7 +2294,7 @@ impl TuxLensApp {
                         div()
                             .text_size(px(11.5))
                             .text_color(theme::text_faint())
-                            .child("填写匹配值…"),
+                            .child(i18n::tr("填写匹配值…", "Enter a match value…")),
                     )
                 };
                 div()
@@ -2111,7 +2355,10 @@ impl TuxLensApp {
                 .px(px(4.))
                 .text_size(px(10.5))
                 .text_color(theme::text_faint())
-                .child("这个条件无需填写匹配值")
+                .child(i18n::tr(
+                    "这个条件无需填写匹配值",
+                    "No value needed for this condition",
+                ))
                 .into_any_element(),
         };
 
@@ -2140,7 +2387,7 @@ impl TuxLensApp {
                     .items_center()
                     .justify_between()
                     .gap(px(6.))
-                    .w(px(174.))
+                    .w(px(kind_button_width()))
                     .h(px(32.))
                     .px(px(9.))
                     .rounded(px(8.))
@@ -2250,7 +2497,10 @@ impl TuxLensApp {
                     .justify_center()
                     .text_size(px(12.))
                     .text_color(theme::text_muted())
-                    .child("没有匹配的进程，试试其它关键词。"),
+                    .child(i18n::tr(
+                        "没有匹配的进程，试试其它关键词。",
+                        "No matching processes — try another keyword.",
+                    )),
             );
         } else {
             for member in &stale_members {
@@ -2296,7 +2546,7 @@ impl TuxLensApp {
                                         .text_size(px(10.))
                                         .text_color(theme::text_muted())
                                         .child(if member.path.is_empty() {
-                                            "（无路径）".to_string()
+                                            i18n::tr("（无路径）", "(no path)").to_string()
                                         } else {
                                             member.path.clone()
                                         }),
@@ -2306,7 +2556,7 @@ impl TuxLensApp {
                             div()
                                 .text_size(px(10.5))
                                 .text_color(theme::warning())
-                                .child("当前未运行"),
+                                .child(i18n::tr("当前未运行", "Not running")),
                         );
                 list = list.child(row);
             }
@@ -2314,73 +2564,82 @@ impl TuxLensApp {
                 let checked = member_ids.contains(candidate.id.as_str());
                 let color = theme::kind_color(candidate.kind);
                 let id = candidate.id.clone();
-                let row =
-                    div()
-                        .id(eid("candidate", &candidate.id))
-                        .flex()
-                        .items_center()
-                        .gap(px(9.))
-                        .min_h(px(44.))
-                        .px(px(10.))
-                        .py(px(5.))
-                        .flex_shrink_0()
-                        .cursor_pointer()
-                        .border_b_1()
-                        .border_color(theme::border_soft().opacity(0.6))
-                        .hover(|style| style.bg(theme::surface().opacity(0.7)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                let row = div()
+                    .id(eid("candidate", &candidate.id))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .min_h(px(44.))
+                    .px(px(10.))
+                    .py(px(5.))
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .border_b_1()
+                    .border_color(theme::border_soft().opacity(0.6))
+                    .hover(|style| style.bg(theme::surface().opacity(0.7)))
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| {
                             this.toggle_editor_member(id.clone(), cx)
-                        }))
-                        .child(checkbox(checked, theme::accent()))
-                        .child(icon_tile(theme::kind_icon(candidate.kind), color, 27., 14.))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme::text())
-                                        .child(candidate.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .font_family(theme::FONT_MONO)
-                                        .text_size(px(10.))
-                                        .text_color(theme::text_muted())
-                                        .child(if candidate.path.is_empty() {
-                                            "（无路径）".to_string()
-                                        } else {
-                                            candidate.path.clone()
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .items_end()
-                                .gap(px(2.))
-                                .flex_shrink_0()
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(color)
-                                        .child(candidate.kind.short_label()),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(theme::FONT_MONO)
-                                        .text_size(px(10.))
-                                        .text_color(theme::text_muted())
-                                        .child(format!("{} 个进程", candidate.count)),
-                                ),
-                        );
+                        }),
+                    )
+                    .child(checkbox(checked, theme::accent()))
+                    .child(icon_tile(theme::kind_icon(candidate.kind), color, 27., 14.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text())
+                                    .child(candidate.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(theme::FONT_MONO)
+                                    .text_size(px(10.))
+                                    .text_color(theme::text_muted())
+                                    .child(if candidate.path.is_empty() {
+                                        i18n::tr("（无路径）", "(no path)").to_string()
+                                    } else {
+                                        candidate.path.clone()
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .gap(px(2.))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(color)
+                                    .child(candidate.kind.short_label()),
+                            )
+                            .child(
+                                div()
+                                    .font_family(theme::FONT_MONO)
+                                    .text_size(px(10.))
+                                    .text_color(theme::text_muted())
+                                    .child(if i18n::is_zh() {
+                                        format!("{} 个进程", candidate.count)
+                                    } else {
+                                        format!(
+                                            "{} {}",
+                                            candidate.count,
+                                            i18n::plural(candidate.count, "process", "processes")
+                                        )
+                                    }),
+                            ),
+                    );
                 list = list.child(row);
             }
         }
@@ -2394,13 +2653,17 @@ impl TuxLensApp {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(section_caption("选择固定的进程成员"))
+                    .child(section_caption(i18n::tr(
+                        "选择固定的进程成员",
+                        "Choose processes to pin",
+                    )))
                     .child(
                         div()
                             .text_size(px(10.5))
                             .text_color(theme::text_muted())
-                            .child(format!(
+                            .child(tf!(
                                 "已选 {} 项 · 按可执行路径固定",
+                                "{} selected · pinned by executable path",
                                 editor.members.len()
                             )),
                     ),
@@ -2444,13 +2707,16 @@ impl TuxLensApp {
                             .text_size(px(16.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme::text())
-                            .child("规则库"),
+                            .child(i18n::tr("规则库", "Rule Library")),
                     )
                     .child(
                         div()
                             .text_size(px(11.))
                             .text_color(theme::text_muted())
-                            .child("把常用条件保存为命名规则；分组通过引用共享，修改一次，所有引用处同步生效。"),
+                            .child(i18n::tr(
+                                "把常用条件保存为命名规则；分组通过引用共享，修改一次，所有引用处同步生效。",
+                                "Save frequently used conditions as named rules; groups share them by reference, so a single edit updates every reference.",
+                            )),
                     ),
             )
             .child(
@@ -2479,7 +2745,8 @@ impl TuxLensApp {
             .overflow_y_scroll()
             .track_scroll(&library.builtin_scroll)
             .pr(px(4.));
-        for rule in builtin_rules() {
+        let builtin_rules = builtin_rules();
+        for rule in &builtin_rules {
             let refs = self.rule_reference_count(rule.id);
             let condition_line = match &rule.content {
                 SavedRuleContent::Rule { rule } => Some(describe_rule(rule)),
@@ -2520,7 +2787,7 @@ impl TuxLensApp {
                                     .bg(theme::accent().opacity(0.1))
                                     .text_size(px(9.5))
                                     .text_color(theme::accent_hi())
-                                    .child(format!("被 {refs} 个分组引用")),
+                                    .child(group_ref_badge(refs)),
                             )
                         }),
                 )
@@ -2537,17 +2804,14 @@ impl TuxLensApp {
                         .font_family(theme::FONT_MONO)
                         .text_size(px(10.))
                         .text_color(theme::blue().opacity(0.9))
-                        .child(format!("规则：{line}")),
+                        .child(tf!("规则：{line}", "Rule: {line}")),
                 );
             } else {
                 card = card.child(
                     div()
                         .text_size(px(10.))
                         .text_color(theme::blue().opacity(0.85))
-                        .child(format!(
-                            "组合条件：{} 个条件节点",
-                            rule_condition_leaf_count(rule)
-                        )),
+                        .child(node_count_label(rule_condition_leaf_count(rule))),
                 );
             }
             builtin_list = builtin_list.child(card);
@@ -2563,12 +2827,12 @@ impl TuxLensApp {
                     .flex()
                     .items_center()
                     .gap(px(7.))
-                    .child(section_caption("内置规则"))
+                    .child(section_caption(i18n::tr("内置规则", "Built-in Rules")))
                     .child(
                         div()
                             .text_size(px(10.5))
                             .text_color(theme::text_faint())
-                            .child(format!("{} 条 · 只读", builtin_rules().len())),
+                            .child(tf!("{} 条 · 只读", "{} · read-only", builtin_rules.len())),
                     ),
             )
             .child(builtin_list);
@@ -2604,7 +2868,7 @@ impl TuxLensApp {
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text_dim())
-                            .child("还没有自定义规则"),
+                            .child(i18n::tr("还没有自定义规则", "No custom rules yet")),
                     )
                     .child(
                         div()
@@ -2612,7 +2876,10 @@ impl TuxLensApp {
                             .line_height(px(18.))
                             .text_center()
                             .text_color(theme::text_muted())
-                            .child("把常用的判断条件保存下来，例如“名称包含 chrome”；之后可在任意分组的条件树里引用它。"),
+                            .child(i18n::tr(
+                                "把常用的判断条件保存下来，例如“名称包含 chrome”；之后可在任意分组的条件树里引用它。",
+                                "Save a condition you use often, such as “Name contains chrome”, then reference it from any group's condition tree.",
+                            )),
                     ),
             );
         }
@@ -2620,7 +2887,9 @@ impl TuxLensApp {
             let refs = self.rule_reference_count(rule.id);
             let subtitle = match &rule.content {
                 SavedRuleContent::Rule { rule } => describe_rule(rule),
-                SavedRuleContent::Condition { .. } => "组合条件".into(),
+                SavedRuleContent::Condition { .. } => {
+                    i18n::tr("组合条件", "Composite condition").into()
+                }
             };
             let rid = rule.id;
             let card =
@@ -2698,9 +2967,17 @@ impl TuxLensApp {
                             .text_size(px(10.))
                             .text_color(theme::text_muted())
                             .child(if refs > 0 {
-                                format!("被 {refs} 个分组引用 · 修改后立即同步")
+                                tf!(
+                                    "{} · 修改后立即同步",
+                                    "{} · edits sync instantly",
+                                    group_ref_badge(refs)
+                                )
                             } else {
-                                "尚未被引用 · 可在分组条件树中选择“引用规则”".to_string()
+                                i18n::tr(
+                                "尚未被引用 · 可在分组条件树中选择“引用规则”",
+                                "Not referenced yet · pick “Rule ref” in a group condition tree",
+                            )
+                            .to_string()
                             }),
                     );
             user_list = user_list.child(card);
@@ -2717,11 +2994,11 @@ impl TuxLensApp {
             .cursor_pointer()
             .text_size(px(11.5))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme::bg())
+            .text_color(theme::on_accent())
             .hover(|style| style.bg(theme::accent_hi()))
             .on_click(cx.listener(|this, _, window, cx| this.open_rule_editor(None, window, cx)))
-            .child(icon("plus", 12., theme::bg()))
-            .child("新建规则");
+            .child(icon("plus", 12., theme::on_accent()))
+            .child(i18n::tr("新建规则", "New Rule"));
         let user_column = div()
             .flex()
             .flex_col()
@@ -2733,13 +3010,13 @@ impl TuxLensApp {
                     .flex()
                     .items_center()
                     .gap(px(7.))
-                    .child(section_caption("我的规则"))
+                    .child(section_caption(i18n::tr("我的规则", "My Rules")))
                     .child(
                         div()
                             .flex_1()
                             .text_size(px(10.5))
                             .text_color(theme::text_faint())
-                            .child(format!("{} 条", self.saved_rules.len())),
+                            .child(rule_count_label(self.saved_rules.len())),
                     )
                     .child(new_rule_button),
             )
@@ -2813,16 +3090,19 @@ impl TuxLensApp {
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme::text())
                             .child(if editing {
-                                "编辑规则"
+                                i18n::tr("编辑规则", "Edit Rule")
                             } else {
-                                "新建规则"
+                                i18n::tr("新建规则", "New Rule")
                             }),
                     )
                     .child(
                         div()
                             .text_size(px(11.))
                             .text_color(theme::text_muted())
-                            .child("保存后可在任意分组的条件树里引用；修改会同步到所有引用处。"),
+                            .child(i18n::tr(
+                                "保存后可在任意分组的条件树里引用；修改会同步到所有引用处。",
+                                "Once saved, reference it in any group's condition tree; edits sync to every reference.",
+                            )),
                     ),
             )
             .child(
@@ -2918,7 +3198,10 @@ impl TuxLensApp {
                     div()
                         .text_size(px(11.5))
                         .text_color(theme::text_muted())
-                        .child("这个条件类型无需填写匹配值，直接根据 Linux 进程信息判断。"),
+                        .child(i18n::tr(
+                            "这个条件类型无需填写匹配值，直接根据 Linux 进程信息判断。",
+                            "This condition type needs no value; it is evaluated directly from Linux process data.",
+                        )),
                 )
                 .into_any_element(),
             ValueMode::Text | ValueMode::Number => {
@@ -2953,8 +3236,9 @@ impl TuxLensApp {
                         div()
                             .text_size(px(10.5))
                             .text_color(theme::text_muted())
-                            .child(format!(
+                            .child(tf!(
                                 "示例：{} · {}",
+                                "e.g. {} · {}",
                                 kind.placeholder(),
                                 kind.description()
                             )),
@@ -3000,7 +3284,7 @@ impl TuxLensApp {
                             .when(active, |el| {
                                 el.child(icon("check", 12., theme::accent_hi()))
                             })
-                            .child(choice.label),
+                            .child(choice.label()),
                     );
                 }
                 wrap.into_any_element()
@@ -3008,9 +3292,17 @@ impl TuxLensApp {
         };
 
         let preview_names = if editor.preview_names.is_empty() {
-            "当前没有进程命中这条规则。".to_string()
+            i18n::tr(
+                "当前没有进程命中这条规则。",
+                "No processes match this rule right now.",
+            )
+            .to_string()
         } else {
-            format!("例如：{}", editor.preview_names.join("、"))
+            tf!(
+                "例如：{}",
+                "e.g. {}",
+                editor.preview_names.join(i18n::tr("、", ", "))
+            )
         };
         let preview_color = if editor.preview_count > 0 {
             theme::accent()
@@ -3027,14 +3319,14 @@ impl TuxLensApp {
             .py(px(17.))
             .overflow_y_scroll()
             .track_scroll(&editor.scroll)
-            .child(field_label("规则名称"))
+            .child(field_label(i18n::tr("规则名称", "Rule Name")))
             .child(name_input)
-            .child(field_label("条件类型"))
+            .child(field_label(i18n::tr("条件类型", "Condition Type")))
             .child(kind_button)
             .child(field_label(if kind.requires_value() {
-                "匹配值"
+                i18n::tr("匹配值", "Match Value")
             } else {
-                "匹配值（无需填写）"
+                i18n::tr("匹配值（无需填写）", "Match Value (not needed)")
             }))
             .child(value_section)
             .child(
@@ -3058,14 +3350,14 @@ impl TuxLensApp {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::text())
-                                    .child("当前快照预览"),
+                                    .child(i18n::tr("当前快照预览", "Current Snapshot Preview")),
                             )
                             .child(
                                 div()
                                     .font_family(theme::FONT_MONO)
                                     .text_size(px(12.))
                                     .text_color(preview_color)
-                                    .child(format!("命中 {} 个进程", editor.preview_count)),
+                                    .child(hit_count(editor.preview_count)),
                             ),
                     )
                     .child(
@@ -3120,7 +3412,7 @@ impl TuxLensApp {
                     .on_click(
                         cx.listener(|this, _, window, cx| this.cancel_rule_editor(window, cx)),
                     )
-                    .child("取消"),
+                    .child(i18n::tr("取消", "Cancel")),
             )
             .child(
                 div()
@@ -3136,14 +3428,14 @@ impl TuxLensApp {
                     .cursor_pointer()
                     .text_size(px(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::bg())
+                    .text_color(theme::on_accent())
                     .hover(|style| style.bg(theme::accent_hi()))
                     .on_click(cx.listener(|this, _, window, cx| this.save_rule_editor(window, cx)))
-                    .child(icon("check", 14., theme::bg()))
+                    .child(icon("check", 14., theme::on_accent()))
                     .child(if editing {
-                        "保存规则"
+                        i18n::tr("保存规则", "Save Rule")
                     } else {
-                        "创建规则"
+                        i18n::tr("创建规则", "Create Rule")
                     }),
             );
 
@@ -3185,20 +3477,24 @@ impl TuxLensApp {
                             .flex_col()
                             .gap(px(6.))
                             .flex_1()
+                            .min_w(px(0.))
                             .child(
                                 div()
                                     .text_size(px(16.))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(theme::text())
-                                    .child("删除这个分组？"),
+                                    .child(i18n::tr("删除这个分组？", "Delete this group?")),
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w(px(0.))
                                     .text_size(px(12.))
                                     .line_height(px(19.))
                                     .text_color(theme::text_dim())
-                                    .child(format!(
-                                        "分组「{name}」的条件树或成员列表将被移除。不会结束任何进程，但此操作无法撤销。"
+                                    .child(tf!(
+                                        "分组「{name}」的条件树或成员列表将被移除。不会结束任何进程，但此操作无法撤销。",
+                                        "The condition tree or member list of “{name}” will be removed. No processes are touched, but this cannot be undone."
                                     )),
                             ),
                     ),
@@ -3228,7 +3524,7 @@ impl TuxLensApp {
                             .text_color(theme::text_dim())
                             .hover(|style| style.bg(theme::surface_hi()))
                             .on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx)))
-                            .child("取消"),
+                            .child(i18n::tr("取消", "Cancel")),
                     )
                     .child(
                         div()
@@ -3244,11 +3540,11 @@ impl TuxLensApp {
                             .cursor_pointer()
                             .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::bg())
+                            .text_color(theme::on_accent())
                             .hover(|style| style.bg(theme::rose()))
                             .on_click(cx.listener(|this, _, window, cx| this.confirm_delete_group(window, cx)))
-                            .child(icon("trash", 13., theme::bg()))
-                            .child("删除分组"),
+                            .child(icon("trash", 13., theme::on_accent()))
+                            .child(i18n::tr("删除分组", "Delete Group")),
                     ),
             );
         Self::overlay_shell("confirm-delete-overlay", card, 460.0, 1000.0)
@@ -3362,7 +3658,7 @@ impl TuxLensApp {
                     .py(px(40.))
                     .text_size(px(12.))
                     .text_color(theme::text_muted())
-                    .child("没有匹配的选项"),
+                    .child(i18n::tr("没有匹配的选项", "No matching options")),
             );
         }
         for option in filtered {
@@ -3456,7 +3752,7 @@ impl TuxLensApp {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x03070be0))
+            .bg(theme::overlay_strong())
             .child(
                 card.w(px(560.0f32.min(vw - 32.0)))
                     .rounded(px(16.))
@@ -3533,7 +3829,9 @@ fn checkbox(checked: bool, color: Hsla) -> gpui::Div {
         } else {
             theme::border_strong()
         })
-        .when(checked, |el| el.child(icon("check", 12., theme::bg())))
+        .when(checked, |el| {
+            el.child(icon("check", 12., theme::on_accent()))
+        })
 }
 
 fn neg_button(node_id: Uuid, negated: bool, cx: &mut Context<TuxLensApp>) -> Stateful<gpui::Div> {
@@ -3567,7 +3865,7 @@ fn neg_button(node_id: Uuid, negated: bool, cx: &mut Context<TuxLensApp>) -> Sta
         })
         .hover(|style| style.text_color(theme::text()))
         .on_click(cx.listener(move |this, _, _, cx| this.toggle_editor_negation(node_id, cx)))
-        .child("非")
+        .child(i18n::tr("非", "NOT"))
 }
 
 fn delete_node_button(node_id: Uuid, cx: &mut Context<TuxLensApp>) -> Stateful<gpui::Div> {
@@ -3604,10 +3902,10 @@ fn primary_small_button(
         .cursor_pointer()
         .text_size(px(11.5))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(theme::bg())
+        .text_color(theme::on_accent())
         .hover(|style| style.bg(theme::accent_hi()))
         .on_click(listener)
-        .child(icon(icon_name, 12., theme::bg()))
+        .child(icon(icon_name, 12., theme::on_accent()))
         .child(label)
 }
 
@@ -3644,6 +3942,48 @@ fn field_label(label: &str) -> AnyElement {
         .text_color(theme::text_muted())
         .child(label.to_string())
         .into_any_element()
+}
+
+fn hit_count(count: usize) -> String {
+    if i18n::is_zh() {
+        format!("命中 {count} 个进程")
+    } else {
+        format!(
+            "{count} {} matched",
+            i18n::plural(count, "process", "processes")
+        )
+    }
+}
+
+fn group_ref_badge(count: usize) -> String {
+    if i18n::is_zh() {
+        format!("被 {count} 个分组引用")
+    } else {
+        format!("Used by {count} {}", i18n::plural(count, "group", "groups"))
+    }
+}
+
+fn node_count_label(count: usize) -> String {
+    if i18n::is_zh() {
+        format!("组合条件：{count} 个条件节点")
+    } else {
+        format!(
+            "Composite condition · {count} {}",
+            i18n::plural(count, "node", "nodes")
+        )
+    }
+}
+
+fn kind_button_width() -> f32 {
+    if i18n::is_zh() { 174. } else { 220. }
+}
+
+fn rule_count_label(count: usize) -> String {
+    if i18n::is_zh() {
+        format!("{count} 条")
+    } else {
+        format!("{count} {}", i18n::plural(count, "rule", "rules"))
+    }
 }
 
 fn rule_condition_leaf_count(rule: &SavedRule) -> usize {

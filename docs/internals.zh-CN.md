@@ -11,20 +11,24 @@
 3. **所有分类共用一套求值引擎。** 内置分类、自定义动态分组、静态分组、分组引用和规则引用全部通过 `GroupEvaluator` 解析。
 4. **默认实时。** 成员计数、规则预览和编辑器草稿预览每次都从最新快照重新计算，不保存陈旧计数器。
 5. **只读查看器。** TuxLens 从不发送信号、结束进程或修改 Nice 值。
+6. **运行期主题与本地化。** 颜色全部通过语义化的 `theme::*()` 令牌解析，由深色 / 浅色两套调色板驱动；界面文字统一走 `i18n::tr(zh, en)` / `tf!`。切换全局状态并通知窗口后，下一帧即可换色、换语言，无需重启。
 
 ## 项目结构
 
 ```text
 src/
   main.rs              窗口入口、资源加载、图标、键位绑定、初始焦点
-  model.rs             领域类型、规则、条件树、内置规则、求值器、搜索、摘要与测试
+  model.rs             领域类型、规则、条件树、内置规则、求值器、搜索、本地化摘要与测试
   system.rs            Linux 采集器：/proc 解析、进程分类、速率差分与测试
-  store.rs             XDG 配置路径、加载 / 保存、加载清洗、示例分组与测试
-  text_input.rs        单行文本输入实体（基于 GPUI 官方 input 示例精简）
-  theme.rs             配色、字体、分类 / 分组图标颜色
+  store.rs             XDG 配置路径、分组 / 规则加载保存、加载清洗、示例分组与测试
+  settings.rs          主题 / 语言偏好、settings.json 持久化、KDE/GTK/GNOME 与区域设置检测、SettingsController 与测试
+  settings_window.rs   独立设置窗口（主题卡片、语言卡片、状态、错误提示与完成按钮）
+  i18n.rs              运行期 Language（Zh/En）、tr(zh, en)、tf! 格式化宏与复数辅助
+  text_input.rs        单行文本输入实体（基于 GPUI 官方 input 示例精简），随主题着色并支持更新占位文本
+  theme.rs             深色 / 浅色调色板、Appearance 全局、语义化颜色令牌、预览、字体
   widgets.rs           图标、图标块、进度条、折线图、双线网络图、核心活跃条
-  app.rs               应用状态、采样 / 轮询、顶栏、指标、列表、总览、详情面板、快捷键
-  app/modals.rs        分组编辑器（条件树 + 静态成员）、规则库、规则编辑器、删除确认、选项选择器
+  app.rs               应用状态、采样 / 轮询、顶栏、指标、列表、总览、详情面板、设置窗口句柄、快捷键
+  app/modals.rs        分组编辑器（条件树 + 静态成员）、规则库、规则编辑器、删除确认、选项选择器、语言实时刷新
 assets/icons/*.svg     内嵌图标，通过 currentColor 着色
 assets/tuxlens*.svg/png 应用图标
 packaging/             tuxlens.desktop 与 install.sh
@@ -49,6 +53,7 @@ docs/                  双语手册（本文件 + features）与截图
 - 暂停时 UI 丢弃到达的快照，但采样线程继续运行，因此差分计数器保持有效，恢复后不会出现尖峰。
 - 选中进程时会把 PID 写入共享的 `Arc<Mutex<Option<u32>>>` 并发送唤醒信号；下一次采样只针对该进程额外读取 `smaps_rollup` 与统计 `/proc/PID/fd`，避免每秒对所有进程做昂贵读取。
 - 点击刷新会发送唤醒信号；采样线程排空多余的唤醒信号后立即采样。
+- `SettingsController` 是在主窗口之前创建的共享 GPUI `Entity`。它加载 `settings.json`、检测系统外观 / 区域设置、应用 `theme` 与 `i18n` 全局状态，并运行一个前台轮询任务（每 1.8 秒），让“跟随系统”持续响应桌面变化。主窗口与设置窗口都观察它。语言变化时主窗口标记 `language_dirty`，下一次渲染会更新输入框占位文本，并通过 `modals::refresh_language` 就地重建打开的选项选择器，同时保留其搜索内容。
 
 ## Linux 数据来源
 
@@ -75,7 +80,7 @@ docs/                  双语手册（本文件 + features）与截图
 
 ## 数据模型与 JSON 结构
 
-状态文件：`$XDG_CONFIG_HOME/tuxlens/groups.json`，未设置时为 `~/.config/tuxlens/groups.json`。保存采用原子写入：先写 `.tmp` 文件再重命名。
+分组 / 规则状态文件：`$XDG_CONFIG_HOME/tuxlens/groups.json`，未设置时为 `~/.config/tuxlens/groups.json`。保存采用原子写入：先写 `.tmp` 文件再重命名。外观与语言偏好独立保存在 `settings.json`（见 [设置文件](#设置文件)）。
 
 顶层文档（`PersistedState`）：
 
@@ -191,6 +196,32 @@ docs/                  双语手册（本文件 + features）与截图
 - 任何与内置 ID 冲突的自定义规则都会被丢弃，内置规则始终优先。
 - JSON 损坏时记录日志并保留原文件，本次运行以空分组与空规则启动。
 
+### 设置文件
+
+偏好文件：`$XDG_CONFIG_HOME/tuxlens/settings.json`（未设置时为 `~/.config/tuxlens/settings.json`），通过 `settings.json.tmp` 原子写入后重命名。
+
+| 字段 | 类型 | 取值 | 默认值 |
+| --- | --- | --- | --- |
+| `version` | 数字 | 当前为 `1` | `1` |
+| `theme` | 字符串 | `"system"`、`"dark"`、`"light"` | `"system"` |
+| `language` | 字符串 | `"system"`、`"zh-CN"`、`"en"`（同时接受 `zh`/`chinese`、`en-US`/`english` 别名） | `"system"` |
+
+```json
+{
+  "version": 1,
+  "theme": "system",
+  "language": "system"
+}
+```
+
+- 缺失字段由 `Settings::default()` 补齐，未知字段忽略。JSON 损坏时记录日志并改用默认值，在下一次修改偏好前不改动原文件。
+- `SettingsController::set_theme` / `set_language` 会更新内存中的偏好，调用 `theme::set_appearance` / `i18n::set_language`，原子落盘，记录保存错误供设置窗口显示，然后通知观察者。仅主题变化时只是重绘；语言变化时还会在主窗口标记 `language_dirty`，下一次渲染重建占位文本与选择器。
+- 系统检测（`settings.rs`）：KDE / Plasma 使用 `kdeglobals` 中 `[Colors:Window] BackgroundNormal` 的感知亮度（没有时看 `ColorScheme` 名称）；其他桌面依次探测 `GTK_THEME`、GTK 3/4 `settings.ini`、GNOME `GSettings`（先 `color-scheme` 再 `gtk-theme`）、KDE 配置和 `COLORFGBG`。区域设置遵循 GNU gettext 优先级（`LC_ALL`、`LC_MESSAGES`、`LANG`、`LANGUAGE`）；没有任何区域变量时读取 `plasma-localerc`、`/etc/locale.conf`、`/etc/default/locale`。`zh*` 解析为中文，`en*`/`C`/`POSIX` 解析为英文，不支持的语言回退英文。完全没有主题线索时沿用最初的深色调色板。
+- 选择 **跟随系统** 时，轮询任务调用 `refresh_system`；检测到的主题或语言变化后更新缓存的系统值、重新应用运行期全局状态并通知观察者。显式选择深色 / 浅色 / 中文 / 英文时不会跟随系统变化，但仍会刷新“跟随系统”卡片的当前值说明。
+- 内置内容不持久化具体语言：`builtin_rules()` 每次调用都重新构造 `Vec<SavedRule>`，因此内置规则名称、说明和条件摘要跟随当前语言。`Choice` 标签同时保存中英文，`RuleKind` / `ProcessKind` / `ProcessCategory` 的标签通过 `tr` 解析。用户创建的分组、规则与成员名称属于数据，不做改写。示例分组按“不存在分组文件”时的当前语言生成。
+
+新增界面文案时：静态文本用 `i18n::tr("中文", "English")`，带格式文本用 `tf!("中文 {value}", "English {value}")`（中英文分支必须使用相同参数），英文复数用 `i18n::plural(n, "process", "processes")`。测试默认语言是中文，请保持中文分支在前。
+
 ## 求值语义
 
 实现位于 `src/model.rs::GroupEvaluator`。
@@ -282,13 +313,13 @@ ID 由 `Uuid::from_u128(0x7475786c_0000_4000_8000_000000000000 + index)` 生成�
 
 ```bash
 cargo run                     # debug 构建
-cargo test                    # 28 个单元测试
+cargo test                    # 33 个单元测试
 cargo check                   # 无 warning
 cargo build --release         # 优化构建：target/release/tuxlens
 ./packaging/install.sh        # 构建并安装到当前用户
 ```
 
-测试覆盖：通配符匹配、后代展开、硬排除、`OR` 下取反的正向包含、分组引用与循环、规则库引用与实时同步、内置分类、静态分组、加入进程语义（包括取反根下重复叶子）、空条件组 / 取反空组、失效引用、搜索语法与大小解析、JSON 往返（包括节点引用字段的 camelCase）、持久化清洗、`/proc` stat 解析、CPU 差分、磁盘过滤、分类示例与 meminfo 解析。
+测试覆盖：通配符匹配、后代展开、硬排除、`OR` 下取反的正向包含、分组引用与循环、规则库引用与实时同步、内置分类、静态分组、加入进程语义（包括取反根下重复叶子）、空条件组 / 取反空组、失效引用、搜索语法与大小解析、JSON 往返（包括节点引用字段的 camelCase）、持久化清洗、设置序列化与偏好解析、KDE/GTK 主题检测与区域语言回退、`/proc` stat 解析、CPU 差分、磁盘过滤、分类示例与 meminfo 解析。
 
 ### Debug 演示钩子
 
@@ -305,11 +336,12 @@ Debug 构建（`debug_assertions`）支持环境变量 `TUXLENS_DEMO`，在启�
 | `rule-library` | 添加两条内存示例规则并打开规则库 |
 | `edit-rule` | 添加示例规则并打开“Firefox 家族”的规则编辑器 |
 | `new-rule` | 添加示例规则并打开空白的规则编辑器 |
+| `settings` | 打开独立设置窗口 |
 | `select` | 首次快照后自动选中名称匹配的运行中进程（见下文） |
 
-`select` 配合 `TUXLENS_SELECT=<子串>`（默认 `firefox`）选择名称包含该子串、RSS 最大的非内核进程；配合 `TUXLENS_DEMO_SCROLL=<像素>` 可滚动详情面板用于截图。演示数据不会自动落盘；如果从演示编辑器保存则会写入，建议实验时使用临时的 `XDG_CONFIG_HOME`。
+`select` 配合 `TUXLENS_SELECT=<子串>`（默认 `firefox`）选择名称包含该子串、RSS 最大的非内核进程；配合 `TUXLENS_DEMO_SCROLL=<像素>` 可滚动详情面板用于截图。与 `TUXLENS_DEMO=...` 配合使用时，Debug 构建还支持 `TUXLENS_DEMO_SWITCH=en-light|en-dark|zh-light|zh-dark`：启动 1.5 秒后通过设置控制器切换语言与主题，同时保留当前演示界面状态（例如打开的选择器或设置窗口），用于验证实时换肤 / 换语言与选择器重建。演示数据不会自动落盘；如果从演示编辑器保存则会写入，建议实验时使用临时的 `XDG_CONFIG_HOME`。（`TUXLENS_DEMO_SWITCH` 会把模拟偏好写入 `settings.json`。）
 
-`docs/` 中的截图由上述钩子在 KDE Wayland、175% 缩放下生成，并裁剪到应用窗口。由于界面目前只有中文，中英文档使用同一组截图。
+`docs/` 中的截图由上述钩子在 KDE Wayland 下生成。`main.png`、`overview.png`、`editor.png`、`rules.png` 为中文深色主题；`settings.png` 与 `main-en-light.png` 为英文浅色主题，并以活动窗口方式截取。中英文档共用同一组截图。
 
 ## 设计取舍与边界
 
@@ -319,7 +351,9 @@ Debug 构建（`debug_assertions`）支持环境变量 `TUXLENS_DEMO`，在启�
 - **为什么进程类型用启发式？** Linux 没有统一的“GUI 应用”标志，systemd cgroup 作用域和控制终端提供了跨桌面的可用信号。类型只是规则的一个取值，用户可以随时用直接规则覆盖。
 - **为什么失效引用视为真空？** 若把缺失的分组引用当成明确条件，删除分组后 `NOT (已删除分组)` 会匹配所有进程。让缺失引用真空化可以让删除行为更可预测，并在条件摘要中显示“已失效的分组引用”。
 - **为什么界面不创建组合型自定义规则？** 数据模型支持 `SavedRuleContent::Condition`（内置分类正在使用），而“引用分组”已经提供了可复用的布尔条件树，无需第二套嵌套机制。未来若增加界面入口，不需要修改数据结构。
-- **界面语言** — 应用本体目前仅简体中文；文档维护英中双语，程序中尚未引入 i18n 层。
+- **为什么主题和语言用全局状态？** 所有视图本来就每一帧从 `theme::*()` 和 `i18n::tr` 重新构建元素树。一对进程级原子变量（当前调色板 + 当前语言）避免了把上下文对象穿透到数百个现有辅助函数与闭包中；切换主题或语言只需替换原子值并通知窗口。设置窗口通过 `theme::preview_palette` 预览两套调色板，而不改变当前生效主题。
+- **为什么用独立窗口而不是再加一层弹窗？** 主窗口已经有弹窗、选择器与 Toast 叠加层；真正的第二个 GPUI 窗口（`WindowKind::Dialog`，与主窗口使用相同的 `app_id = tuxlens`）让设置保持独立，用户可以实时看到背后主窗口换色、换语言，并且由 `TuxLensApp::settings_window` 记录句柄，使顶栏按钮能把已打开的设置窗口重新带到前台。
+- **界面语言** — 简体中文与英文是一等界面语言；不支持的系统区域设置回退英文。内置内容实时切换，用户输入的名称保持原文。新增语言需要扩展 `i18n::Language`，并在 `tr`/`tf!` 中提供对应分支；当前的双语辅助形式让调用点保持简洁。
 
 ## 许可
 
