@@ -1,0 +1,4107 @@
+//! TuxLens main application: state, actions and the primary window views.
+
+mod modals;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use gpui::{
+    AnyElement, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement,
+    IntoElement, KeyBinding, KeyDownEvent, ParentElement, Render, ScrollHandle, SharedString,
+    Stateful, Styled, Task, UniformListScrollHandle, Window, div, prelude::*, px, rgba,
+    uniform_list,
+};
+use uuid::Uuid;
+
+use crate::model::*;
+use crate::store;
+use crate::system::{self, Collector};
+use crate::text_input::*;
+use crate::theme;
+use crate::widgets::*;
+
+use crate::text_input::{
+    Backspace, Copy as CopyAction, Cut, Delete, End, Home, Left, Paste, Right, SelectAll,
+    SelectLeft, SelectRight, ShowCharacterPalette,
+};
+
+const HISTORY_LEN: usize = 48;
+const SIDEBAR_WIDTH: f32 = 236.0;
+const DETAIL_WIDTH: f32 = 328.0;
+
+// Table column widths (shared by header and rows).
+const COL_KIND: f32 = 76.0;
+const COL_CPU: f32 = 84.0;
+const COL_MEM: f32 = 92.0;
+const COL_THREADS: f32 = 54.0;
+const COL_PID: f32 = 64.0;
+const COL_USER: f32 = 82.0;
+
+// ---------------------------------------------------------------------------
+// UI state types
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MainView {
+    List,
+    Overview,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Selection {
+    All,
+    Category(ProcessCategory),
+    Group(Uuid),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortKey {
+    Cpu,
+    Memory,
+    Name,
+    Kind,
+    Threads,
+    Pid,
+    User,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SortState {
+    pub key: SortKey,
+    pub desc: bool,
+}
+
+impl Default for SortState {
+    fn default() -> Self {
+        Self {
+            key: SortKey::Cpu,
+            desc: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum InputBinding {
+    Search,
+    EditorName,
+    EditorCandidateSearch,
+    EditorRuleValue(Uuid),
+    RuleEditorName,
+    RuleEditorValue,
+    PickerSearch,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum InputSubmit {
+    None,
+    SaveGroup,
+    SaveRuleEditor,
+    Search,
+}
+
+#[derive(Clone)]
+pub struct AppCandidate {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub count: usize,
+    pub kind: ProcessKind,
+}
+
+pub struct GroupEditorState {
+    pub draft_id: Uuid,
+    pub is_new: bool,
+    pub name: String,
+    pub icon: String,
+    pub is_dynamic: bool,
+    pub condition: ConditionNode,
+    pub members: Vec<GroupMember>,
+    pub include_children: bool,
+    pub preview_count: usize,
+    pub preview_names: Vec<String>,
+    pub candidate_search: String,
+    pub candidates: Vec<AppCandidate>,
+    pub name_input: Entity<TextInput>,
+    pub candidate_input: Option<Entity<TextInput>>,
+    pub value_inputs: HashMap<Uuid, Entity<TextInput>>,
+    pub scroll: ScrollHandle,
+    pub notice: Option<String>,
+}
+
+impl GroupEditorState {
+    pub fn to_group(&self) -> ProcessGroup {
+        let name = self.name.trim();
+        ProcessGroup {
+            id: self.draft_id,
+            name: if name.is_empty() {
+                "未命名分组".into()
+            } else {
+                name.to_string()
+            },
+            icon: if self.icon.is_empty() {
+                "layers".into()
+            } else {
+                self.icon.clone()
+            },
+            is_dynamic: self.is_dynamic,
+            condition: self.condition.clone(),
+            members: self.members.clone(),
+            include_children: self.include_children,
+        }
+    }
+}
+
+pub struct RuleLibraryState {
+    pub builtin_scroll: ScrollHandle,
+    pub user_scroll: ScrollHandle,
+}
+
+pub struct RuleEditorState {
+    pub editing_id: Option<Uuid>,
+    pub name: String,
+    pub rule: GroupRule,
+    pub preview_count: usize,
+    pub preview_names: Vec<String>,
+    pub name_input: Entity<TextInput>,
+    pub value_input: Option<Entity<TextInput>>,
+    pub scroll: ScrollHandle,
+    pub notice: Option<String>,
+}
+
+pub enum Modal {
+    None,
+    GroupEditor(GroupEditorState),
+    RuleLibrary(RuleLibraryState),
+    RuleEditor(RuleEditorState),
+    ConfirmDeleteGroup { group_id: Uuid, name: String },
+}
+
+#[derive(Clone, Debug)]
+pub enum PickerAction {
+    NodeRuleKind(Uuid),
+    NodeRuleRef(Uuid),
+    NodeNewRuleRef(Uuid),
+    NodeGroupRef(Uuid),
+    NodeNewGroupRef(Uuid),
+    NodeChoice(Uuid),
+    RuleEditorKind,
+    GroupIcon,
+}
+
+#[derive(Clone)]
+pub struct PickerOption {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub icon: String,
+    pub color: Hsla,
+    pub badge: Option<String>,
+}
+
+pub struct PickerState {
+    pub title: String,
+    pub action: PickerAction,
+    pub options: Vec<PickerOption>,
+    pub selected: Option<String>,
+    pub search: String,
+    pub search_input: Entity<TextInput>,
+    pub scroll: ScrollHandle,
+}
+
+pub struct Toast {
+    pub message: String,
+    pub at: Instant,
+    pub color: Hsla,
+}
+
+pub struct History {
+    pub cpu: VecDeque<f32>,
+    pub mem: VecDeque<f32>,
+    pub load: VecDeque<f32>,
+    pub rx: VecDeque<f32>,
+    pub tx: VecDeque<f32>,
+}
+
+impl History {
+    fn new() -> Self {
+        Self {
+            cpu: VecDeque::from([0.0]),
+            mem: VecDeque::from([0.0]),
+            load: VecDeque::from([0.0]),
+            rx: VecDeque::from([0.0]),
+            tx: VecDeque::from([0.0]),
+        }
+    }
+
+    fn push(&mut self, snapshot: &SystemSnapshot) {
+        fn push_cap<T>(queue: &mut VecDeque<T>, value: T) {
+            queue.push_back(value);
+            while queue.len() > HISTORY_LEN {
+                queue.pop_front();
+            }
+        }
+        push_cap(&mut self.cpu, snapshot.cpu_usage.clamp(0.0, 100.0));
+        push_cap(&mut self.mem, snapshot.mem_used_percent().clamp(0.0, 100.0));
+        push_cap(&mut self.load, snapshot.load1);
+        push_cap(&mut self.rx, snapshot.net_rx_bps as f32);
+        push_cap(&mut self.tx, snapshot.net_tx_bps as f32);
+    }
+}
+
+#[derive(Clone)]
+struct RowView {
+    pid: u32,
+    name: String,
+    path: String,
+    kind: ProcessKind,
+    cpu: f32,
+    mem: u64,
+    threads: u32,
+    user: String,
+}
+
+// ---------------------------------------------------------------------------
+// Application
+// ---------------------------------------------------------------------------
+
+pub struct TuxLensApp {
+    snapshot: SystemSnapshot,
+    pid_index: HashMap<u32, usize>,
+    groups: Vec<ProcessGroup>,
+    saved_rules: Vec<SavedRule>,
+    memberships: HashMap<Uuid, HashSet<u32>>,
+    category_memberships: HashMap<ProcessCategory, HashSet<u32>>,
+    rows: Vec<u32>,
+    selection: Selection,
+    view: MainView,
+    search: String,
+    search_error: Option<String>,
+    sort: SortState,
+    selected_pid: Option<u32>,
+    detail_open: bool,
+    history: History,
+    detail_cpu_hist: VecDeque<f32>,
+    detail_mem_hist: VecDeque<u32>,
+    paused: bool,
+    last_updated: Option<Instant>,
+    modal: Modal,
+    picker: Option<PickerState>,
+    toast: Option<Toast>,
+    detail_pid: Arc<Mutex<Option<u32>>>,
+    wake_tx: Sender<()>,
+    root_focus: FocusHandle,
+    search_input: Entity<TextInput>,
+    list_scroll: UniformListScrollHandle,
+    overview_scroll: ScrollHandle,
+    detail_scroll: ScrollHandle,
+    #[cfg(debug_assertions)]
+    demo_select_name: Option<String>,
+    #[cfg(debug_assertions)]
+    debug_env_applied: bool,
+    _task: Task<()>,
+}
+
+impl TuxLensApp {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let (groups, saved_rules) = store::load_state();
+        let detail_pid = Arc::new(Mutex::new(None));
+        let (snap_tx, snap_rx) = mpsc::channel::<SystemSnapshot>();
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        let detail_for_thread = detail_pid.clone();
+        thread::Builder::new()
+            .name("tuxlens-sampler".into())
+            .spawn(move || sampler_loop(detail_for_thread, snap_tx, wake_rx))
+            .expect("spawn sampler thread");
+
+        let search_input = build_text_input(
+            cx,
+            "搜索进程，或 cpu>5 mem>500MB",
+            "",
+            InputBinding::Search,
+            InputSubmit::Search,
+        );
+
+        let task = spawn_snapshot_poller(cx, snap_rx);
+        let root_focus = cx.focus_handle();
+
+        let mut app = Self {
+            snapshot: SystemSnapshot::empty(),
+            pid_index: HashMap::new(),
+            groups,
+            saved_rules,
+            memberships: HashMap::new(),
+            category_memberships: HashMap::new(),
+            rows: Vec::new(),
+            selection: Selection::All,
+            view: MainView::List,
+            search: String::new(),
+            search_error: None,
+            sort: SortState::default(),
+            selected_pid: None,
+            detail_open: true,
+            history: History::new(),
+            detail_cpu_hist: VecDeque::new(),
+            detail_mem_hist: VecDeque::new(),
+            paused: false,
+            last_updated: None,
+            modal: Modal::None,
+            picker: None,
+            toast: None,
+            detail_pid,
+            wake_tx,
+            root_focus,
+            search_input,
+            list_scroll: UniformListScrollHandle::new(),
+            overview_scroll: ScrollHandle::new(),
+            detail_scroll: ScrollHandle::new(),
+            #[cfg(debug_assertions)]
+            demo_select_name: None,
+            #[cfg(debug_assertions)]
+            debug_env_applied: false,
+            _task: task,
+        };
+        app.rebuild_view();
+        app
+    }
+
+    /// Debug-build-only hooks used to capture documentation screenshots:
+    /// `TUXLENS_DEMO=overview|edit-group|new-group|rule-library|edit-rule|new-rule|select`.
+    /// Release builds compile this out.
+    #[cfg(debug_assertions)]
+    fn apply_debug_env(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(demo) = std::env::var("TUXLENS_DEMO") else {
+            return;
+        };
+
+        // Add a few in-memory demo rules so the rule library / picker previews
+        // look representative. They are only persisted if the user saves.
+        let rule_id = if matches!(
+            demo.as_str(),
+            "edit-group" | "rule-library" | "edit-rule" | "picker"
+        ) {
+            let firefox = SavedRule::user_rule(
+                "Firefox 家族",
+                GroupRule::new(RuleKind::NamePattern, "*firefox*"),
+            );
+            let heavy =
+                SavedRule::user_rule("大内存进程", GroupRule::new(RuleKind::MemAtLeastMb, "500"));
+            let id = firefox.id;
+            self.saved_rules.push(firefox);
+            self.saved_rules.push(heavy);
+            Some(id)
+        } else {
+            None
+        };
+
+        let demo_group_id = if matches!(demo.as_str(), "edit-group" | "picker") {
+            let mut group = ProcessGroup::new_dynamic("桌面重负载");
+            group.icon = "code".into();
+            let mut not_kwin = ConditionNode::simple_rule(RuleKind::NameContains, "kwin");
+            not_kwin.negated = true;
+            group.condition = ConditionNode::group(
+                Combinator::Any,
+                vec![
+                    ConditionNode::group(
+                        Combinator::All,
+                        vec![
+                            ConditionNode::simple_rule(RuleKind::ProcessKind, "desktop"),
+                            ConditionNode::simple_rule(RuleKind::MemAtLeastMb, "200"),
+                        ],
+                    ),
+                    ConditionNode::group(
+                        Combinator::All,
+                        vec![
+                            not_kwin,
+                            ConditionNode::simple_rule(RuleKind::CpuAtLeast, "1.5"),
+                        ],
+                    ),
+                    rule_id
+                        .map(ConditionNode::rule_ref)
+                        .unwrap_or_else(|| ConditionNode::rule_ref(RULE_CONTAINER)),
+                ],
+            );
+            let id = group.id;
+            self.groups.insert(0, group);
+            Some(id)
+        } else {
+            None
+        };
+
+        self.rebuild_view();
+        match demo.as_str() {
+            "overview" => {
+                self.view = MainView::Overview;
+                self.detail_open = false;
+            }
+            "edit-group" => {
+                if let Some(id) = demo_group_id {
+                    self.open_group_editor(Some(id), window, cx);
+                }
+            }
+            "picker" => {
+                if let Some(id) = demo_group_id {
+                    self.open_group_editor(Some(id), window, cx);
+                    if let Modal::GroupEditor(editor) = &self.modal {
+                        if let Some(first_child) = editor.condition.children().first() {
+                            let node_id = first_child.id;
+                            self.open_editor_kind_picker(node_id, window, cx);
+                        }
+                    }
+                }
+            }
+            "new-group" => self.open_group_editor(None, window, cx),
+            "new-static" => {
+                self.open_group_editor(None, window, cx);
+                self.set_editor_dynamic(false, cx);
+            }
+            "delete" => {
+                if let Some(id) = self.groups.first().map(|g| g.id) {
+                    self.open_confirm_delete_group(id, window, cx);
+                }
+            }
+            "rule-library" => self.open_rule_library(window, cx),
+            "edit-rule" => {
+                if let Some(id) = rule_id {
+                    self.open_rule_editor(Some(id), window, cx);
+                }
+            }
+            "new-rule" => self.open_rule_editor(None, window, cx),
+            "select" => {
+                self.demo_select_name =
+                    Some(std::env::var("TUXLENS_SELECT").unwrap_or_else(|_| "firefox".into()));
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // Data pipeline
+    // -----------------------------------------------------------------------
+
+    fn rebuild_index(&mut self) {
+        self.pid_index.clear();
+        for (index, process) in self.snapshot.processes.iter().enumerate() {
+            self.pid_index.insert(process.pid, index);
+        }
+    }
+
+    fn rebuild_view(&mut self) {
+        self.memberships =
+            compute_group_memberships(&self.groups, &self.snapshot.processes, &self.saved_rules);
+        self.category_memberships =
+            compute_category_memberships(&self.snapshot.processes, &self.saved_rules);
+
+        // Keep selection valid after deletions.
+        if let Selection::Group(id) = self.selection {
+            if !self.groups.iter().any(|g| g.id == id) {
+                self.selection = Selection::All;
+            }
+        }
+
+        let query = match SearchQuery::parse(&self.search) {
+            Ok(query) => {
+                self.search_error = None;
+                Some(query)
+            }
+            Err(err) => {
+                self.search_error = Some(err);
+                None
+            }
+        };
+
+        let member_filter: Option<&HashSet<u32>> = match &self.selection {
+            Selection::All => None,
+            Selection::Category(category) => self.category_memberships.get(category),
+            Selection::Group(id) => self.memberships.get(id),
+        };
+
+        let mut rows: Vec<&ProcessInfo> = self
+            .snapshot
+            .processes
+            .iter()
+            .filter(|process| member_filter.map_or(true, |set| set.contains(&process.pid)))
+            .filter(|process| query.as_ref().map_or(true, |q| q.matches(process)))
+            .collect();
+
+        let key = self.sort.key;
+        let desc = self.sort.desc;
+        rows.sort_by(|a, b| {
+            let ordering = match key {
+                SortKey::Cpu => a.cpu_percent.total_cmp(&b.cpu_percent),
+                SortKey::Memory => a.rss_bytes.cmp(&b.rss_bytes),
+                SortKey::Name => a
+                    .name
+                    .to_lowercase()
+                    .cmp(&b.name.to_lowercase())
+                    .then_with(|| a.pid.cmp(&b.pid)),
+                SortKey::Kind => kind_rank(a.kind)
+                    .cmp(&kind_rank(b.kind))
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                SortKey::Threads => a.threads.cmp(&b.threads),
+                SortKey::Pid => a.pid.cmp(&b.pid),
+                SortKey::User => a
+                    .user
+                    .to_lowercase()
+                    .cmp(&b.user.to_lowercase())
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            };
+            let ordering = if desc { ordering.reverse() } else { ordering };
+            ordering.then_with(|| a.pid.cmp(&b.pid))
+        });
+        self.rows = rows.into_iter().map(|p| p.pid).collect();
+    }
+
+    fn on_snapshot(&mut self, snapshot: SystemSnapshot, cx: &mut Context<Self>) {
+        if snapshot.processes.is_empty() && self.snapshot.processes.is_empty() {
+            // Still apply metrics (very early in boot / restricted /proc).
+        }
+        self.snapshot = snapshot;
+        self.rebuild_index();
+        self.last_updated = Some(Instant::now());
+        self.history.push(&self.snapshot);
+
+        if let Some(pid) = self.selected_pid {
+            let sample = self.find_process(pid).map(|process| {
+                (
+                    process.cpu_percent,
+                    (process.rss_bytes / (1024 * 1024)).min(u32::MAX as u64) as u32,
+                )
+            });
+            if let Some((cpu, mem_mb)) = sample {
+                self.detail_cpu_hist.push_back(cpu);
+                while self.detail_cpu_hist.len() > 40 {
+                    self.detail_cpu_hist.pop_front();
+                }
+                self.detail_mem_hist.push_back(mem_mb);
+                while self.detail_mem_hist.len() > 40 {
+                    self.detail_mem_hist.pop_front();
+                }
+            } else {
+                self.selected_pid = None;
+                *self.detail_pid.lock().unwrap() = None;
+                self.detail_cpu_hist.clear();
+                self.detail_mem_hist.clear();
+            }
+        }
+        self.rebuild_view();
+
+        // If the editor is open, keep previews / candidates fresh with live data.
+        self.refresh_open_editor_after_snapshot(cx);
+        #[cfg(debug_assertions)]
+        {
+            if let Some(wanted) = self.demo_select_name.clone() {
+                let needle = wanted.to_lowercase();
+                let pid = self
+                    .snapshot
+                    .processes
+                    .iter()
+                    .filter(|p| {
+                        p.kind != ProcessKind::Kernel && p.name.to_lowercase().contains(&needle)
+                    })
+                    .max_by_key(|p| p.rss_bytes)
+                    .map(|p| p.pid);
+                if let Some(pid) = pid {
+                    self.demo_select_name = None;
+                    self.select_process(pid, cx);
+                    if let Ok(offset) = std::env::var("TUXLENS_DEMO_SCROLL") {
+                        if let Ok(offset) = offset.parse::<f32>() {
+                            self.detail_scroll
+                                .set_offset(gpui::point(px(0.), px(-offset)));
+                        }
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn refresh_open_editor_after_snapshot(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.modal, Modal::RuleEditor(_)) {
+            if let Modal::RuleEditor(mut editor) = std::mem::replace(&mut self.modal, Modal::None) {
+                self.refresh_rule_preview(&mut editor);
+                self.modal = Modal::RuleEditor(editor);
+            }
+            return;
+        }
+        if !matches!(self.modal, Modal::GroupEditor(_)) {
+            return;
+        }
+        let Modal::GroupEditor(mut editor) = std::mem::replace(&mut self.modal, Modal::None) else {
+            return;
+        };
+        editor.candidates = build_candidates(&self.snapshot.processes);
+        self.refresh_group_preview(&mut editor);
+        self.modal = Modal::GroupEditor(editor);
+        self.ensure_editor_inputs(cx);
+    }
+
+    pub fn find_process(&self, pid: u32) -> Option<&ProcessInfo> {
+        self.pid_index
+            .get(&pid)
+            .and_then(|index| self.snapshot.processes.get(*index))
+            .filter(|p| p.pid == pid)
+    }
+
+    // -----------------------------------------------------------------------
+    // Toasts & background
+    // -----------------------------------------------------------------------
+
+    pub fn show_toast(&mut self, message: impl Into<String>, color: Hsla) {
+        self.toast = Some(Toast {
+            message: message.into(),
+            at: Instant::now(),
+            color,
+        });
+    }
+
+    fn clear_expired_toast(&mut self) -> bool {
+        if let Some(toast) = &self.toast {
+            if toast.at.elapsed() > Duration::from_millis(2800) {
+                self.toast = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    // -----------------------------------------------------------------------
+    // Inputs
+    // -----------------------------------------------------------------------
+
+    fn handle_input_change(&mut self, binding: InputBinding, text: &str, cx: &mut Context<Self>) {
+        match binding {
+            InputBinding::Search => {
+                self.search = text.to_string();
+                self.rebuild_view();
+            }
+            InputBinding::EditorName => {
+                if let Modal::GroupEditor(editor) = &mut self.modal {
+                    editor.name = text.to_string();
+                    editor.notice = None;
+                }
+            }
+            InputBinding::EditorCandidateSearch => {
+                if let Modal::GroupEditor(editor) = &mut self.modal {
+                    editor.candidate_search = text.to_string();
+                }
+            }
+            InputBinding::EditorRuleValue(node_id) => {
+                if let Modal::GroupEditor(mut editor) =
+                    std::mem::replace(&mut self.modal, Modal::None)
+                {
+                    if let Some(node) = editor.condition.find_mut(node_id) {
+                        if let NodeKind::Rule { rule } = &mut node.kind {
+                            rule.value = text.to_string();
+                        }
+                    }
+                    editor.notice = None;
+                    self.refresh_group_preview(&mut editor);
+                    self.modal = Modal::GroupEditor(editor);
+                }
+            }
+            InputBinding::RuleEditorName => {
+                if let Modal::RuleEditor(editor) = &mut self.modal {
+                    editor.name = text.to_string();
+                    editor.notice = None;
+                }
+            }
+            InputBinding::RuleEditorValue => {
+                if let Modal::RuleEditor(mut editor) =
+                    std::mem::replace(&mut self.modal, Modal::None)
+                {
+                    editor.rule.value = text.to_string();
+                    editor.notice = None;
+                    self.refresh_rule_preview(&mut editor);
+                    self.modal = Modal::RuleEditor(editor);
+                }
+            }
+            InputBinding::PickerSearch => {
+                if let Some(picker) = &mut self.picker {
+                    picker.search = text.to_string();
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_input_submit(
+        &mut self,
+        submit: InputSubmit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match submit {
+            InputSubmit::SaveGroup => self.save_group_editor(window, cx),
+            InputSubmit::SaveRuleEditor => self.save_rule_editor(window, cx),
+            InputSubmit::None | InputSubmit::Search => {}
+        }
+    }
+
+    fn ensure_editor_inputs(&mut self, cx: &mut Context<Self>) {
+        // Rule editor: one value input for text / number rule kinds.
+        if let Modal::RuleEditor(editor) = &self.modal {
+            let needs_value_input = matches!(
+                editor.rule.kind.value_mode(),
+                ValueMode::Text | ValueMode::Number
+            );
+            if needs_value_input && editor.value_input.is_none() {
+                let initial = editor.rule.value.clone();
+                let input = build_text_input(
+                    cx,
+                    editor.rule.kind.placeholder(),
+                    initial,
+                    InputBinding::RuleEditorValue,
+                    InputSubmit::SaveRuleEditor,
+                );
+                if let Modal::RuleEditor(editor) = &mut self.modal {
+                    editor.value_input = Some(input);
+                }
+            }
+            return;
+        }
+
+        let Modal::GroupEditor(editor) = &self.modal else {
+            return;
+        };
+        // Candidate search input exists only while the static member picker is shown.
+        let need_candidate_input = !editor.is_dynamic && editor.candidate_input.is_none();
+        let mut needed_values: Vec<(Uuid, String)> = Vec::new();
+        collect_text_value_nodes(&editor.condition, &mut needed_values);
+        let needed_values: Vec<(Uuid, String)> = needed_values
+            .into_iter()
+            .filter(|(id, _)| !editor.value_inputs.contains_key(id))
+            .collect();
+
+        if !need_candidate_input && needed_values.is_empty() {
+            return;
+        }
+        if need_candidate_input {
+            let input = build_text_input(
+                cx,
+                "搜索进程名称或路径…",
+                "",
+                InputBinding::EditorCandidateSearch,
+                InputSubmit::None,
+            );
+            if let Modal::GroupEditor(editor) = &mut self.modal {
+                editor.candidate_input = Some(input);
+            }
+        }
+        for (node_id, initial) in needed_values {
+            let input = build_text_input(
+                cx,
+                "填写匹配值…",
+                initial,
+                InputBinding::EditorRuleValue(node_id),
+                InputSubmit::None,
+            );
+            if let Modal::GroupEditor(editor) = &mut self.modal {
+                editor.value_inputs.insert(node_id, input);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Navigation / filters / sorting
+    // -----------------------------------------------------------------------
+
+    fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.selection = Selection::All;
+        self.view = MainView::List;
+        self.rebuild_view();
+        cx.notify();
+    }
+
+    fn select_category(&mut self, category: ProcessCategory, cx: &mut Context<Self>) {
+        self.selection = Selection::Category(category);
+        self.view = MainView::List;
+        self.rebuild_view();
+        cx.notify();
+    }
+
+    fn select_group(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        self.selection = Selection::Group(id);
+        self.view = MainView::List;
+        self.rebuild_view();
+        cx.notify();
+    }
+
+    fn clear_filter(&mut self, cx: &mut Context<Self>) {
+        self.selection = Selection::All;
+        self.rebuild_view();
+        cx.notify();
+    }
+
+    fn set_view(&mut self, view: MainView, cx: &mut Context<Self>) {
+        self.view = view;
+        cx.notify();
+    }
+
+    fn set_sort(&mut self, key: SortKey, cx: &mut Context<Self>) {
+        if self.sort.key == key {
+            self.sort.desc = !self.sort.desc;
+        } else {
+            self.sort.key = key;
+            self.sort.desc = !matches!(key, SortKey::Name | SortKey::User | SortKey::Pid);
+        }
+        self.rebuild_view();
+        cx.notify();
+    }
+
+    fn select_process(&mut self, pid: u32, cx: &mut Context<Self>) {
+        if self.selected_pid != Some(pid) {
+            self.detail_cpu_hist.clear();
+            self.detail_mem_hist.clear();
+            let sample = self.find_process(pid).map(|process| {
+                (
+                    process.cpu_percent,
+                    (process.rss_bytes / (1024 * 1024)) as u32,
+                )
+            });
+            if let Some((cpu, mem_mb)) = sample {
+                self.detail_cpu_hist.push_back(cpu);
+                self.detail_mem_hist.push_back(mem_mb);
+            }
+        }
+        self.selected_pid = Some(pid);
+        self.detail_open = true;
+        *self.detail_pid.lock().unwrap() = Some(pid);
+        // Nudge the sampler so PSS / FD count for the newly selected process
+        // shows up as soon as possible.
+        let _ = self.wake_tx.send(());
+        cx.notify();
+    }
+
+    fn close_detail(&mut self, cx: &mut Context<Self>) {
+        self.detail_open = false;
+        cx.notify();
+    }
+
+    fn toggle_pause(&mut self, cx: &mut Context<Self>) {
+        self.paused = !self.paused;
+        if self.paused {
+            self.show_toast("已暂停刷新，当前数据已冻结", theme::warning());
+        } else {
+            let _ = self.wake_tx.send(());
+            self.show_toast("已恢复实时刷新", theme::accent());
+        }
+        cx.notify();
+    }
+
+    fn manual_refresh(&mut self, cx: &mut Context<Self>) {
+        let _ = self.wake_tx.send(());
+        if self.paused {
+            self.show_toast("当前已暂停，点击继续后再刷新", theme::warning());
+        }
+        cx.notify();
+    }
+
+    fn modal_is_none(&self) -> bool {
+        matches!(self.modal, Modal::None)
+    }
+
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.clear();
+        self.search_error = None;
+        self.search_input
+            .update(cx, |input, cx| input.set_content("", window, cx));
+        self.rebuild_view();
+        cx.notify();
+    }
+
+    fn handle_root_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let control = event.keystroke.modifiers.control;
+
+        // Global shortcuts (only when no overlay is capturing input).
+        if control && self.modal_is_none() && self.picker.is_none() && key == "f" {
+            let handle = self.search_input.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if control && self.modal_is_none() && self.picker.is_none() && key == "n" {
+            self.open_group_editor(None, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        if key != "escape" {
+            return;
+        }
+        if self.picker.is_some() {
+            self.close_picker(window, cx);
+            cx.stop_propagation();
+        } else if matches!(self.modal, Modal::RuleEditor(_)) {
+            self.open_rule_library(window, cx);
+            cx.stop_propagation();
+        } else if !matches!(self.modal, Modal::None) {
+            self.modal = Modal::None;
+            window.focus(&self.root_focus, cx);
+            cx.notify();
+            cx.stop_propagation();
+        } else if !self.search.is_empty() {
+            self.clear_search(window, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Header texts
+    // -----------------------------------------------------------------------
+
+    fn header_title(&self) -> String {
+        match &self.selection {
+            Selection::All => "全部进程".into(),
+            Selection::Category(category) => category.label().into(),
+            Selection::Group(id) => self
+                .groups
+                .iter()
+                .find(|g| g.id == *id)
+                .map(|g| g.name.clone())
+                .unwrap_or_else(|| "自定义分组".into()),
+        }
+    }
+
+    fn header_subtitle(&self) -> String {
+        match &self.selection {
+            Selection::All => format!(
+                "{} · {} 个进程 · 采样自 /proc",
+                if self.snapshot.hostname.is_empty() {
+                    "Linux"
+                } else {
+                    &self.snapshot.hostname
+                },
+                self.snapshot.processes.len()
+            ),
+            Selection::Category(category) => {
+                format!(
+                    "内置分类 · {} · 与规则库共用同一套判定逻辑",
+                    category.label()
+                )
+            }
+            Selection::Group(id) => {
+                if let Some(group) = self.groups.iter().find(|g| g.id == *id) {
+                    format!(
+                        "自定义分组 · {} · {}",
+                        if group.is_dynamic {
+                            "动态规则"
+                        } else {
+                            "静态成员"
+                        },
+                        truncate_chars(&describe_group(group, &self.saved_rules, &self.groups), 46)
+                    )
+                } else {
+                    String::new()
+                }
+            }
+        }
+    }
+
+    fn current_group(&self) -> Option<&ProcessGroup> {
+        match &self.selection {
+            Selection::Group(id) => self.groups.iter().find(|g| g.id == *id),
+            _ => None,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Render: root
+    // -----------------------------------------------------------------------
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let total = self.snapshot.processes.len();
+
+        let mut body = div()
+            .id("sidebar-scroll")
+            .flex()
+            .flex_col()
+            .gap(px(22.))
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .px(px(12.))
+            .py(px(14.));
+
+        // --- Overview -----------------------------------------------------
+        let all_active = self.view == MainView::List && self.selection == Selection::All;
+        let all_row = div()
+            .id("nav-all")
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .h(px(36.))
+            .px(px(10.))
+            .rounded(px(9.))
+            .cursor_pointer()
+            .bg(if all_active {
+                theme::accent().opacity(0.13)
+            } else {
+                rgba(0x00000000).into()
+            })
+            .hover(|style| style.bg(theme::surface().opacity(0.8)))
+            .on_click(cx.listener(|this, _, _, cx| this.select_all(cx)))
+            .child(icon(
+                "list",
+                16.,
+                if all_active {
+                    theme::accent_hi()
+                } else {
+                    theme::text_dim()
+                },
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if all_active {
+                        theme::text()
+                    } else {
+                        theme::text_dim()
+                    })
+                    .child("全部进程"),
+            )
+            .child(
+                div()
+                    .font_family(theme::FONT_MONO)
+                    .text_size(px(11.))
+                    .text_color(if all_active {
+                        theme::accent_hi()
+                    } else {
+                        theme::text_muted()
+                    })
+                    .child(total.to_string()),
+            );
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(section_caption("总览"))
+                .child(all_row),
+        );
+
+        // --- Built-in categories ------------------------------------------
+        let mut category_rows = div().flex().flex_col().gap(px(3.));
+        for category in ProcessCategory::ALL {
+            let active =
+                self.view == MainView::List && self.selection == Selection::Category(category);
+            let count = self
+                .category_memberships
+                .get(&category)
+                .map(|set| set.len())
+                .unwrap_or(0);
+            let color = theme::category_color(category);
+            let row = div()
+                .id(("nav-cat", category as usize))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .h(px(35.))
+                .px(px(10.))
+                .rounded(px(9.))
+                .cursor_pointer()
+                .bg(if active {
+                    color.opacity(0.13)
+                } else {
+                    rgba(0x00000000).into()
+                })
+                .hover(|style| style.bg(theme::surface().opacity(0.8)))
+                .on_click(cx.listener(move |this, _, _, cx| this.select_category(category, cx)))
+                .child(icon(theme::category_icon(category), 15., color))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(13.))
+                        .text_color(if active {
+                            theme::text()
+                        } else {
+                            theme::text_dim()
+                        })
+                        .child(category.label()),
+                )
+                .child(
+                    div()
+                        .font_family(theme::FONT_MONO)
+                        .text_size(px(11.))
+                        .text_color(if active { color } else { theme::text_muted() })
+                        .child(count.to_string()),
+                );
+            category_rows = category_rows.child(row);
+        }
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(section_caption("内置分类"))
+                .child(category_rows),
+        );
+
+        // --- Custom groups ------------------------------------------------
+        let mut group_rows = div().flex().flex_col().gap(px(3.));
+        if self.groups.is_empty() {
+            group_rows = group_rows.child(
+                div()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .text_size(px(11.5))
+                    .line_height(px(18.))
+                    .text_color(theme::text_muted())
+                    .child("还没有分组。点击下方按钮，用条件树或静态成员创建一个分类。"),
+            );
+        }
+        for group in &self.groups {
+            let active =
+                self.view == MainView::List && self.selection == Selection::Group(group.id);
+            let count = self
+                .memberships
+                .get(&group.id)
+                .map(|set| set.len())
+                .unwrap_or(0);
+            let color = theme::group_icon_color(&group.icon);
+            let group_name: SharedString = format!("side-group-{}", group.id).into();
+            let gid = group.id;
+            let row = div()
+                .id(eid("nav-group", group.id))
+                .group(group_name.clone())
+                .flex()
+                .items_center()
+                .gap(px(9.))
+                .h(px(35.))
+                .pl(px(10.))
+                .pr(px(6.))
+                .rounded(px(9.))
+                .cursor_pointer()
+                .bg(if active {
+                    color.opacity(0.13)
+                } else {
+                    rgba(0x00000000).into()
+                })
+                .hover(|style| style.bg(theme::surface().opacity(0.8)))
+                .on_click(cx.listener(move |this, _, _, cx| this.select_group(gid, cx)))
+                .child(icon(&group.icon, 15., color))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(px(13.))
+                        .text_color(if active {
+                            theme::text()
+                        } else {
+                            theme::text_dim()
+                        })
+                        .child(group.name.clone()),
+                )
+                .child(
+                    div()
+                        .font_family(theme::FONT_MONO)
+                        .text_size(px(10.5))
+                        .text_color(if active { color } else { theme::text_muted() })
+                        .group_hover(group_name.clone(), |style| style.opacity(0.0))
+                        .child(count.to_string()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .opacity(0.0)
+                        .group_hover(group_name.clone(), |style| style.opacity(1.0))
+                        .child(
+                            div()
+                                .id(eid("edit-group", group.id))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(22.))
+                                .h(px(22.))
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(theme::raised()))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_group_editor(Some(gid), window, cx);
+                                }))
+                                .child(icon("edit", 12.5, theme::text_dim())),
+                        )
+                        .child(
+                            div()
+                                .id(eid("delete-group", group.id))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(22.))
+                                .h(px(22.))
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(theme::danger().opacity(0.15)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_confirm_delete_group(gid, window, cx);
+                                }))
+                                .child(icon("trash", 12.5, theme::text_dim())),
+                        ),
+                );
+            group_rows = group_rows.child(row);
+        }
+        let new_group_button = div()
+            .id("sidebar-new-group")
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .h(px(34.))
+            .mt(px(4.))
+            .rounded(px(9.))
+            .border_1()
+            .border_dashed()
+            .border_color(theme::border_strong())
+            .cursor_pointer()
+            .text_size(px(12.))
+            .text_color(theme::text_dim())
+            .hover(|style| {
+                style
+                    .bg(theme::accent().opacity(0.08))
+                    .border_color(theme::accent().opacity(0.55))
+                    .text_color(theme::accent_hi())
+            })
+            .on_click(cx.listener(|this, _, window, cx| this.open_group_editor(None, window, cx)))
+            .child(icon("plus", 14., theme::accent()))
+            .child("新建分组");
+
+        let groups_header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(section_caption("自定义分组"))
+            .child(
+                div()
+                    .id("sidebar-add-group-icon")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(22.))
+                    .h(px(22.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::surface_hi()))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_group_editor(None, window, cx)),
+                    )
+                    .child(icon("plus", 14., theme::text_dim())),
+            );
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(groups_header)
+                .child(group_rows)
+                .child(new_group_button),
+        );
+
+        // --- Rule library card --------------------------------------------
+        let custom_rule_count = self.saved_rules.len();
+        let rule_card = div()
+            .id("open-rule-library")
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(12.))
+            .rounded(px(12.))
+            .bg(theme::surface().opacity(0.72))
+            .border_1()
+            .border_color(theme::border_soft())
+            .cursor_pointer()
+            .hover(|style| style.border_color(theme::border_strong()))
+            .on_click(cx.listener(|this, _, window, cx| this.open_rule_library(window, cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .child(icon_tile("book", theme::blue(), 28., 15.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text())
+                                    .child("规则库"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme::text_muted())
+                                    .child(format!(
+                                        "{} 条内置 · {} 条自定义",
+                                        builtin_rules().len(),
+                                        custom_rule_count
+                                    )),
+                            ),
+                    )
+                    .child(icon("chevron-right", 14., theme::text_muted())),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .line_height(px(16.))
+                    .text_color(theme::text_muted())
+                    .child("保存常用规则，在任意分组中引用；修改一次，所有引用同步生效。"),
+            );
+        body = body.child(rule_card);
+
+        // --- Footer --------------------------------------------------------
+        let live_color = if self.paused {
+            theme::warning()
+        } else {
+            theme::accent()
+        };
+        let footer = div()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .px(px(16.))
+            .py(px(12.))
+            .border_t_1()
+            .border_color(theme::border_soft())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .child(dot(live_color, 6.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme::text_dim())
+                            .child(if self.paused {
+                                "已暂停 · 数据已冻结"
+                            } else {
+                                "实时采样 · 每秒刷新"
+                            }),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .font_family(theme::FONT_MONO)
+                            .text_size(px(10.))
+                            .text_color(theme::text_faint())
+                            .child(format!(
+                                "已运行 {}",
+                                format_duration(self.snapshot.uptime_secs)
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(theme::text_muted())
+                    .truncate()
+                    .child(system::host_summary(&self.snapshot)),
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .w(px(SIDEBAR_WIDTH))
+            .h_full()
+            .flex_shrink_0()
+            .bg(theme::sidebar())
+            .border_r_1()
+            .border_color(theme::border_soft())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(11.))
+                    .h(px(70.))
+                    .px(px(18.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(36.))
+                            .h(px(36.))
+                            .rounded(px(11.))
+                            .bg(gradient_bg(theme::accent(), theme::blue()))
+                            .child(icon("tuxlens", 23., theme::bg())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(18.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::text())
+                                    .child("TuxLens"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme::text_muted())
+                                    .child("Linux 资源洞察"),
+                            ),
+                    ),
+            )
+            .child(body)
+            .child(footer)
+            .into_any_element()
+    }
+
+    fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (title, subtitle) = if self.view == MainView::Overview {
+            (
+                "分组总览".to_string(),
+                format!(
+                    "内置分类与自定义分组的实时汇总 · {} 个内置分类 · {} 个自定义分组 · {} 个进程",
+                    ProcessCategory::ALL.len(),
+                    self.groups.len(),
+                    self.snapshot.processes.len()
+                ),
+            )
+        } else {
+            (self.header_title(), self.header_subtitle())
+        };
+        let current_group = if self.view == MainView::List {
+            self.current_group().cloned()
+        } else {
+            None
+        };
+
+        let mut title_block = div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .min_w(px(0.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .text_size(px(20.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::text())
+                            .truncate()
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme::text_muted())
+                            .truncate()
+                            .child(subtitle),
+                    ),
+            );
+        if let Some(group) = &current_group {
+            let gid = group.id;
+            title_block = title_block.child(
+                div()
+                    .id("header-edit-group")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(28.))
+                    .h(px(28.))
+                    .rounded(px(8.))
+                    .bg(theme::surface())
+                    .border_1()
+                    .border_color(theme::border())
+                    .cursor_pointer()
+                    .hover(|style| style.border_color(theme::accent().opacity(0.6)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_group_editor(Some(gid), window, cx)
+                    }))
+                    .child(icon("edit", 13., theme::text_dim())),
+            );
+        }
+
+        // Search box.
+        let search_border = if self.search_error.is_some() {
+            theme::danger().opacity(0.7)
+        } else {
+            theme::border()
+        };
+        let mut search_box = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .w(px(292.))
+            .h(px(36.))
+            .px(px(11.))
+            .rounded(px(10.))
+            .bg(theme::input())
+            .border_1()
+            .border_color(search_border)
+            .child(icon("search", 15., theme::text_muted()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.5))
+                    .line_height(px(18.))
+                    .text_color(theme::text())
+                    .child(self.search_input.clone()),
+            );
+        if !self.search.is_empty() {
+            search_box = search_box.child(
+                div()
+                    .id("clear-search")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(22.))
+                    .h(px(22.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::surface_hi()))
+                    .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx)))
+                    .child(icon("x", 12., theme::text_muted())),
+            );
+        }
+
+        // View switch.
+        let view_button =
+            |view: MainView, label: &'static str, icon_name: &'static str| -> Stateful<gpui::Div> {
+                let active = self.view == view;
+                div()
+                    .id((
+                        "view-tab",
+                        if view == MainView::List {
+                            0usize
+                        } else {
+                            1usize
+                        },
+                    ))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(28.))
+                    .px(px(12.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .bg(if active {
+                        theme::accent().opacity(0.16)
+                    } else {
+                        rgba(0x00000000).into()
+                    })
+                    .text_size(px(12.))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active {
+                        theme::accent_hi()
+                    } else {
+                        theme::text_dim()
+                    })
+                    .hover(|style| style.text_color(theme::text()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_view(view, cx)))
+                    .child(icon(
+                        icon_name,
+                        13.,
+                        if active {
+                            theme::accent_hi()
+                        } else {
+                            theme::text_muted()
+                        },
+                    ))
+                    .child(label)
+            };
+        let view_switch = div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .p(px(3.))
+            .rounded(px(10.))
+            .bg(theme::surface())
+            .border_1()
+            .border_color(theme::border())
+            .child(view_button(MainView::List, "列表", "list"))
+            .child(view_button(MainView::Overview, "分组", "layers"));
+
+        // Action buttons.
+        let icon_action =
+            |id: &'static str, name: &'static str, color: Hsla| -> Stateful<gpui::Div> {
+                div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(36.))
+                    .h(px(36.))
+                    .rounded(px(10.))
+                    .bg(theme::surface())
+                    .border_1()
+                    .border_color(theme::border())
+                    .cursor_pointer()
+                    .hover(|style| {
+                        style
+                            .bg(theme::surface_hi())
+                            .border_color(theme::border_strong())
+                    })
+                    .child(icon(name, 15., color))
+            };
+        let pause_button = icon_action(
+            "toggle-pause",
+            if self.paused { "play" } else { "pause" },
+            if self.paused {
+                theme::warning()
+            } else {
+                theme::text_dim()
+            },
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx)));
+        let refresh_button = icon_action("manual-refresh", "refresh", theme::text_dim())
+            .on_click(cx.listener(|this, _, _, cx| this.manual_refresh(cx)));
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(16.))
+            .h(px(70.))
+            .px(px(22.))
+            .flex_shrink_0()
+            .bg(theme::bg())
+            .border_b_1()
+            .border_color(theme::border_soft())
+            .child(title_block)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .flex_shrink_0()
+                    .child(search_box)
+                    .child(view_switch)
+                    .child(pause_button)
+                    .child(refresh_button),
+            )
+            .into_any_element()
+    }
+
+    fn render_metrics(&self) -> AnyElement {
+        let snap = &self.snapshot;
+
+        // --- CPU card ------------------------------------------------------
+        let cpu_value = format!("{:.1}%", snap.cpu_usage);
+        let cpu_chip_color = if snap.cpu_usage >= 85.0 {
+            theme::rose()
+        } else if snap.cpu_usage >= 60.0 {
+            theme::amber()
+        } else {
+            theme::cpu()
+        };
+        let cpu_card = metric_card(
+            "cpu",
+            "CPU",
+            theme::cpu(),
+            &cpu_value,
+            &format!(
+                "{} 线程 · 用户 {:.0}% · 系统 {:.0}%",
+                snap.cpu_count, snap.cpu_user, snap.cpu_system
+            ),
+            cpu_chip_color,
+            div()
+                .flex()
+                .items_end()
+                .gap(px(10.))
+                .h(px(34.))
+                .w_full()
+                .child(div().flex_1().min_w(px(0.)).h_full().child(line_chart(
+                    self.history.cpu.iter().copied().collect(),
+                    Some(100.0),
+                    theme::cpu(),
+                    true,
+                    true,
+                )))
+                .child(core_bars(&snap.core_usages, 74., 30., theme::cpu())),
+        );
+
+        // --- Memory card ---------------------------------------------------
+        let mem_pct = snap.mem_used_percent();
+        let mem_color = if mem_pct >= 88.0 {
+            theme::rose()
+        } else if mem_pct >= 72.0 {
+            theme::amber()
+        } else {
+            theme::mem()
+        };
+        let used_ratio = if snap.mem_total > 0 {
+            snap.mem_used as f32 / snap.mem_total as f32
+        } else {
+            0.0
+        };
+        let cache_ratio = if snap.mem_total > 0 {
+            snap.mem_cached as f32 / snap.mem_total as f32
+        } else {
+            0.0
+        };
+        let remaining = (1.0 - used_ratio - cache_ratio).max(0.0);
+        let mem_card = metric_card(
+            "memory",
+            "内存",
+            theme::mem(),
+            &format!("{:.1}%", mem_pct),
+            &format!(
+                "{} / {}",
+                format_bytes(snap.mem_used),
+                format_bytes(snap.mem_total)
+            ),
+            theme::mem(),
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .w_full()
+                .child(
+                    div()
+                        .flex()
+                        .w_full()
+                        .h(px(7.))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .bg(theme::surface_hi())
+                        .child(div().h_full().w(px(220.0 * used_ratio)).bg(mem_color))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(px(220.0 * cache_ratio))
+                                .bg(theme::blue().opacity(0.55)),
+                        )
+                        .child(div().h_full().w(px(220.0 * remaining))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(px(10.))
+                        .text_color(theme::text_muted())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(dot(mem_color, 5.))
+                                .child(format!("已用 {}", format_bytes(snap.mem_used))),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(dot(theme::blue().opacity(0.65), 5.))
+                                .child(format!("缓存 {}", format_bytes(snap.mem_cached))),
+                        ),
+                ),
+        );
+
+        // --- Network card --------------------------------------------------
+        let net_card = metric_card(
+            "network",
+            "网络吞吐",
+            theme::net_rx(),
+            &format!("↓ {}", format_rate_compact(snap.net_rx_bps)),
+            &format!("↑ {} · 不含回环", format_rate(snap.net_tx_bps)),
+            theme::net_rx(),
+            div().w_full().h(px(34.)).child(dual_line_chart(
+                self.history.rx.iter().copied().collect(),
+                self.history.tx.iter().copied().collect(),
+                theme::net_rx(),
+                theme::net_tx(),
+            )),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .text_size(px(10.))
+                .text_color(theme::text_muted())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(dot(theme::net_rx(), 5.))
+                        .child("接收"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(dot(theme::net_tx(), 5.))
+                        .child("发送"),
+                ),
+        );
+
+        // --- Load + disk card ----------------------------------------------
+        let load_card = metric_card(
+            "load",
+            "负载与磁盘",
+            theme::amber(),
+            &format!("{:.2}", snap.load1),
+            &format!("5 分钟 {:.2} · 15 分钟 {:.2}", snap.load5, snap.load15),
+            theme::amber(),
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .w_full()
+                .child(div().flex_1().min_w(px(0.)).h(px(34.)).child(line_chart(
+                    self.history.load.iter().copied().collect(),
+                    None,
+                    theme::amber(),
+                    true,
+                    true,
+                )))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .flex_shrink_0()
+                        .font_family(theme::FONT_MONO)
+                        .text_size(px(10.))
+                        .text_color(theme::text_muted())
+                        .child(format!("读 {}", format_rate(snap.disk_read_bps)))
+                        .child(format!("写 {}", format_rate(snap.disk_write_bps))),
+                ),
+        );
+
+        div()
+            .flex()
+            .items_stretch()
+            .gap(px(12.))
+            .px(px(22.))
+            .pt(px(14.))
+            .pb(px(10.))
+            .flex_shrink_0()
+            .child(div().flex_1().min_w(px(0.)).child(cpu_card))
+            .child(div().flex_1().min_w(px(0.)).child(mem_card))
+            .child(div().flex_1().min_w(px(0.)).child(net_card))
+            .child(div().flex_1().min_w(px(0.)).child(load_card))
+            .into_any_element()
+    }
+
+    // -----------------------------------------------------------------------
+    // Render: process list
+    // -----------------------------------------------------------------------
+
+    fn render_table_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let group = self.current_group();
+        let selected_count = self.rows.len();
+        let total = self.snapshot.processes.len();
+
+        let mut left = div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .min_w(px(0.))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text())
+                    .child(format!("{selected_count} 个进程")),
+            );
+        if selected_count != total {
+            left = left.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme::text_muted())
+                    .child(format!("共 {total} 个")),
+            );
+        }
+
+        if let Some(group) = group {
+            let gid = group.id;
+            let color = theme::group_icon_color(&group.icon);
+            left = left.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .h(px(25.))
+                    .pl(px(8.))
+                    .pr(px(4.))
+                    .rounded_full()
+                    .bg(color.opacity(0.12))
+                    .border_1()
+                    .border_color(color.opacity(0.25))
+                    .child(icon(&group.icon, 12., color))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(color)
+                            .child(truncate_chars(&group.name, 20)),
+                    )
+                    .child(
+                        div()
+                            .id("toolbar-edit-group")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(20.))
+                            .h(px(20.))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(color.opacity(0.2)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_group_editor(Some(gid), window, cx);
+                            }))
+                            .child(icon("edit", 11., color)),
+                    )
+                    .child(
+                        div()
+                            .id("toolbar-clear-filter")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(20.))
+                            .h(px(20.))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(color.opacity(0.2)))
+                            .on_click(cx.listener(|this, _, _, cx| this.clear_filter(cx)))
+                            .child(icon("x", 11., color)),
+                    ),
+            );
+        } else if let Selection::Category(category) = &self.selection {
+            let category = *category;
+            let color = theme::category_color(category);
+            left = left.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .h(px(25.))
+                    .px(px(8.))
+                    .rounded_full()
+                    .bg(color.opacity(0.12))
+                    .border_1()
+                    .border_color(color.opacity(0.25))
+                    .child(icon(theme::category_icon(category), 12., color))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(color)
+                            .child(category.label()),
+                    )
+                    .child(
+                        div()
+                            .id("toolbar-clear-category")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(20.))
+                            .h(px(20.))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(color.opacity(0.2)))
+                            .on_click(cx.listener(|this, _, _, cx| this.clear_filter(cx)))
+                            .child(icon("x", 11., color)),
+                    ),
+            );
+        }
+
+        if let Some(error) = &self.search_error {
+            left = left.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(icon("alert", 13., theme::danger()))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme::danger())
+                            .truncate()
+                            .child(format!("查询语法有误：{error}")),
+                    ),
+            );
+        }
+
+        let live_color = if self.paused {
+            theme::warning()
+        } else {
+            theme::accent()
+        };
+        let detail_color = if self.detail_open {
+            theme::accent_hi()
+        } else {
+            theme::text_dim()
+        };
+        let right = div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(dot(live_color, 6.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme::text_muted())
+                            .child(if self.paused {
+                                "已暂停".to_string()
+                            } else if let Some(updated) = self.last_updated {
+                                format!("实时 · {:.0} 秒前更新", updated.elapsed().as_secs_f32())
+                            } else {
+                                "正在采样…".to_string()
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("toggle-detail")
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .h(px(27.))
+                    .px(px(9.))
+                    .rounded(px(8.))
+                    .bg(if self.detail_open {
+                        theme::accent().opacity(0.1)
+                    } else {
+                        theme::surface().opacity(0.6)
+                    })
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::surface_hi()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.detail_open = !this.detail_open;
+                        cx.notify();
+                    }))
+                    .child(icon("info", 13., detail_color))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(detail_color)
+                            .child("详情"),
+                    ),
+            );
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .h(px(42.))
+            .px(px(22.))
+            .flex_shrink_0()
+            .child(left)
+            .child(right)
+            .into_any_element()
+    }
+
+    fn sort_header_cell(
+        &self,
+        key: SortKey,
+        label: &'static str,
+        width: Option<f32>,
+        align_right: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<gpui::Div> {
+        let active = self.sort.key == key;
+        let color = if active {
+            theme::accent_hi()
+        } else {
+            theme::text_muted()
+        };
+        let mut cell = div()
+            .id(("sort", key as usize))
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .h_full()
+            .cursor_pointer()
+            .text_size(px(11.))
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(color)
+            .hover(|style| style.text_color(theme::text()))
+            .on_click(cx.listener(move |this, _, _, cx| this.set_sort(key, cx)));
+        if let Some(width) = width {
+            cell = cell.w(px(width)).flex_shrink_0().pl(px(10.));
+            if align_right {
+                cell = cell.justify_end();
+            }
+        } else {
+            cell = cell.flex_1().min_w(px(0.));
+        }
+        cell = cell.child(label);
+        if active {
+            cell = cell.child(icon(
+                if self.sort.desc {
+                    "arrow-down"
+                } else {
+                    "arrow-up"
+                },
+                11.,
+                theme::accent_hi(),
+            ));
+        }
+        cell
+    }
+
+    fn render_table_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .items_center()
+            .h(px(36.))
+            .px(px(22.))
+            .flex_shrink_0()
+            .bg(theme::panel())
+            .border_t_1()
+            .border_b_1()
+            .border_color(theme::border_soft())
+            .child(self.sort_header_cell(SortKey::Name, "进程名称 / 可执行路径", None, false, cx))
+            .child(self.sort_header_cell(SortKey::Kind, "类型", Some(COL_KIND), false, cx))
+            .child(self.sort_header_cell(SortKey::Cpu, "CPU", Some(COL_CPU), false, cx))
+            .child(self.sort_header_cell(SortKey::Memory, "内存", Some(COL_MEM), false, cx))
+            .child(self.sort_header_cell(SortKey::Threads, "线程", Some(COL_THREADS), false, cx))
+            .child(self.sort_header_cell(SortKey::Pid, "PID", Some(COL_PID), false, cx))
+            .child(self.sort_header_cell(SortKey::User, "用户", Some(COL_USER), false, cx))
+            .into_any_element()
+    }
+
+    fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let rows: Rc<Vec<RowView>> = Rc::new(
+            self.rows
+                .iter()
+                .filter_map(|pid| self.find_process(*pid))
+                .map(|process| RowView {
+                    pid: process.pid,
+                    name: process.name.clone(),
+                    path: if process.exe.is_empty() {
+                        if process.cmdline.is_empty() {
+                            "[kernel]".into()
+                        } else {
+                            process.cmdline.clone()
+                        }
+                    } else {
+                        process.exe.clone()
+                    },
+                    kind: process.kind,
+                    cpu: process.cpu_percent,
+                    mem: process.rss_bytes,
+                    threads: process.threads,
+                    user: process.user.clone(),
+                })
+                .collect(),
+        );
+
+        if rows.is_empty() {
+            let message = if self.search_error.is_some() {
+                "查询条件有误，请修改搜索框中的表达式"
+            } else if self.selected_pid.is_some()
+                || !self.search.is_empty()
+                || self.selection != Selection::All
+            {
+                "没有符合条件的进程"
+            } else {
+                "正在读取 /proc…"
+            };
+            let hint = if self.selection != Selection::All {
+                "可以调整搜索条件，或在分组编辑器中放宽规则。"
+            } else {
+                "试试搜索 cpu>5、mem>500MB，或从左侧选择一个分组。"
+            };
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.))
+                .child(self.render_table_header(cx))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(10.))
+                        .child(icon_tile("search", theme::text_muted(), 46., 22.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_dim())
+                                .child(message),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(theme::text_muted())
+                                .child(hint),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        let entity = cx.entity();
+        let selected_pid = self.selected_pid;
+        let list = uniform_list("process-rows", rows.len(), move |range, _window, _cx| {
+            range
+                .map(|index| {
+                    let row = rows[index].clone();
+                    let selected = selected_pid == Some(row.pid);
+                    let entity = entity.clone();
+                    let pid = row.pid;
+                    let color = theme::kind_color(row.kind);
+                    let row_bg = if selected {
+                        theme::accent().opacity(0.10)
+                    } else if index % 2 == 0 {
+                        rgba(0x00000000).into()
+                    } else {
+                        rgba(0xffffff05).into()
+                    };
+
+                    let row_el = div()
+                        .id(("process-row", row.pid))
+                        .flex()
+                        .items_center()
+                        .w_full()
+                        .h(px(52.))
+                        .px(px(22.))
+                        .bg(row_bg)
+                        .border_b_1()
+                        .border_color(theme::border_soft().opacity(0.65))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme::surface().opacity(0.72)))
+                        .on_click(move |_, _window, cx| {
+                            entity.update(cx, |this, cx| this.select_process(pid, cx));
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .flex_1()
+                                .min_w(px(0.))
+                                .pr(px(8.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .flex_shrink_0()
+                                        .w(px(30.))
+                                        .h(px(30.))
+                                        .rounded(px(9.))
+                                        .bg(color.opacity(if selected { 0.22 } else { 0.12 }))
+                                        .border_1()
+                                        .border_color(color.opacity(0.25))
+                                        .child(icon(theme::kind_icon(row.kind), 15., color)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.))
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if selected {
+                                                    theme::text()
+                                                } else {
+                                                    theme::text().opacity(0.94)
+                                                })
+                                                .child(row.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .font_family(theme::FONT_MONO)
+                                                .text_size(px(10.))
+                                                .text_color(theme::text_muted())
+                                                .child(row.path.clone()),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div().w(px(COL_KIND)).flex_shrink_0().pl(px(10.)).child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(44.))
+                                    .h(px(21.))
+                                    .rounded(px(6.))
+                                    .bg(color.opacity(0.11))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(color)
+                                    .child(row.kind.short_label()),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .w(px(COL_CPU))
+                                .flex_shrink_0()
+                                .pl(px(10.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .font_family(theme::FONT_MONO)
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if row.cpu >= 50.0 {
+                                            theme::rose()
+                                        } else if row.cpu >= 10.0 {
+                                            theme::amber()
+                                        } else if row.cpu > 0.05 {
+                                            theme::cpu()
+                                        } else {
+                                            theme::text_muted()
+                                        })
+                                        .child(if row.cpu >= 0.05 {
+                                            format!("{:.1}%", row.cpu)
+                                        } else {
+                                            "0.0%".into()
+                                        }),
+                                )
+                                .child(meter(
+                                    (row.cpu / 100.0).clamp(0.0, 1.0),
+                                    if row.cpu >= 50.0 {
+                                        theme::rose()
+                                    } else {
+                                        theme::cpu()
+                                    },
+                                    48.,
+                                    3.,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .w(px(COL_MEM))
+                                .flex_shrink_0()
+                                .pl(px(10.))
+                                .font_family(theme::FONT_MONO)
+                                .text_size(px(12.))
+                                .text_color(if row.mem >= 1024 * 1024 * 1024 {
+                                    theme::mem()
+                                } else {
+                                    theme::text_dim()
+                                })
+                                .child(format_bytes_short(row.mem)),
+                        )
+                        .child(
+                            div()
+                                .w(px(COL_THREADS))
+                                .flex_shrink_0()
+                                .pl(px(10.))
+                                .font_family(theme::FONT_MONO)
+                                .text_size(px(11.5))
+                                .text_color(theme::text_dim())
+                                .child(row.threads.to_string()),
+                        )
+                        .child(
+                            div()
+                                .w(px(COL_PID))
+                                .flex_shrink_0()
+                                .pl(px(10.))
+                                .font_family(theme::FONT_MONO)
+                                .text_size(px(11.5))
+                                .text_color(theme::text_muted())
+                                .child(row.pid.to_string()),
+                        )
+                        .child(
+                            div()
+                                .w(px(COL_USER))
+                                .flex_shrink_0()
+                                .pl(px(10.))
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(theme::text_dim())
+                                .child(row.user.clone()),
+                        );
+                    row_el.into_any_element()
+                })
+                .collect::<Vec<_>>()
+        })
+        .track_scroll(&self.list_scroll)
+        .flex_1()
+        .min_h(px(0.));
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .flex_shrink_0()
+            .child(self.render_table_header(cx))
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_hidden()
+                    .child(list),
+            )
+            .into_any_element()
+    }
+
+    // -----------------------------------------------------------------------
+    // Render: group overview
+    // -----------------------------------------------------------------------
+
+    fn summarize_members(&self, members: &HashSet<u32>) -> (f32, u64, Vec<&ProcessInfo>) {
+        let mut cpu = 0.0f32;
+        let mut mem = 0u64;
+        let mut procs: Vec<&ProcessInfo> = Vec::new();
+        for pid in members {
+            if let Some(process) = self.find_process(*pid) {
+                cpu += process.cpu_percent;
+                mem += process.rss_bytes;
+                procs.push(process);
+            }
+        }
+        procs.sort_by(|a, b| {
+            b.cpu_percent
+                .total_cmp(&a.cpu_percent)
+                .then_with(|| b.rss_bytes.cmp(&a.rss_bytes))
+        });
+        (cpu, mem, procs)
+    }
+
+    fn render_overview(&self, cx: &mut Context<Self>) -> AnyElement {
+        let snap = &self.snapshot;
+        let total_procs = snap.processes.len().max(1) as f32;
+
+        let mut content = div().flex().flex_col().gap(px(18.));
+
+        // Page heading.
+        content = content.child(
+            div()
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap(px(16.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_size(px(18.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::text())
+                                .child("分组总览"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(theme::text_muted())
+                                .child("把进程按你的方式归类：内置分类、动态条件树、静态成员与规则库引用，都会在这里实时汇总。"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("overview-new-group")
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .h(px(34.))
+                        .px(px(14.))
+                        .rounded(px(9.))
+                        .bg(theme::accent())
+                        .cursor_pointer()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::bg())
+                        .hover(|style| style.bg(theme::accent_hi()))
+                        .on_click(cx.listener(|this, _, window, cx| this.open_group_editor(None, window, cx)))
+                        .child(icon("plus", 14., theme::bg()))
+                        .child("新建分组"),
+                ),
+        );
+
+        // Built-in category tiles.
+        let mut category_tiles = div().flex().items_stretch().gap(px(12.)).w_full();
+        for category in ProcessCategory::ALL {
+            let members = self.category_memberships.get(&category);
+            let (count, cpu, mem) = match members {
+                Some(set) => {
+                    let (cpu, mem, procs) = self.summarize_members(set);
+                    (procs.len(), cpu, mem)
+                }
+                None => (0, 0.0, 0),
+            };
+            let color = theme::category_color(category);
+            let share = count as f32 / total_procs;
+            let tile = div()
+                .id(("overview-cat", category as usize))
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .flex_1()
+                .min_w(px(0.))
+                .p(px(14.))
+                .rounded(px(13.))
+                .bg(theme::panel())
+                .border_1()
+                .border_color(theme::border_soft())
+                .cursor_pointer()
+                .hover(|style| {
+                    style
+                        .border_color(color.opacity(0.5))
+                        .bg(theme::surface().opacity(0.65))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.select_category(category, cx)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(9.))
+                        .child(icon_tile(theme::category_icon(category), color, 30., 15.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_dim())
+                                .child(category.label()),
+                        )
+                        .child(
+                            div()
+                                .font_family(theme::FONT_MONO)
+                                .text_size(px(20.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text())
+                                .child(count.to_string()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .w_full()
+                        .h(px(4.))
+                        .rounded_full()
+                        .bg(theme::surface_hi())
+                        .overflow_hidden()
+                        .child(div().h_full().w(px(190. * share)).bg(color.opacity(0.9))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .font_family(theme::FONT_MONO)
+                        .text_size(px(10.5))
+                        .text_color(theme::text_muted())
+                        .child(format!("CPU {:.1}%", cpu))
+                        .child(format!("内存 {}", format_bytes_short(mem))),
+                );
+            category_tiles = category_tiles.child(tile);
+        }
+        content = content.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(9.))
+                .child(section_caption("内置分类 · 与规则库共用判定逻辑"))
+                .child(category_tiles),
+        );
+
+        // Custom groups grid.
+        let mut grid = div().grid().grid_cols(2).gap(px(14.)).w_full();
+
+        for group in &self.groups {
+            let members = self.memberships.get(&group.id);
+            let (count, cpu, mem, procs) = match members {
+                Some(set) => {
+                    let (cpu, mem, procs) = self.summarize_members(set);
+                    (set.len(), cpu, mem, procs)
+                }
+                None => (0, 0.0, 0, Vec::new()),
+            };
+            let color = theme::group_icon_color(&group.icon);
+            let summary =
+                truncate_chars(&describe_group(group, &self.saved_rules, &self.groups), 64);
+            let gid = group.id;
+            let mut referenced = HashSet::new();
+            if group.is_dynamic {
+                group.condition.referenced_rule_ids(&mut referenced);
+            }
+
+            let mut top = div().flex().flex_col().gap(px(5.));
+            if procs.is_empty() {
+                top = top.child(
+                    div()
+                        .h(px(68.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(8.))
+                        .bg(theme::input().opacity(0.6))
+                        .text_size(px(11.5))
+                        .text_color(theme::text_muted())
+                        .child(if group.is_dynamic {
+                            "当前没有匹配的进程，编辑条件或等待新进程出现"
+                        } else {
+                            "还没有成员，编辑分组并勾选要固定的进程"
+                        }),
+                );
+            } else {
+                for process in procs.iter().take(3) {
+                    let pcolor = theme::kind_color(process.kind);
+                    top = top.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .h(px(21.))
+                            .child(dot(pcolor, 6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(theme::text_dim())
+                                    .child(process.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .font_family(theme::FONT_MONO)
+                                    .text_size(px(10.5))
+                                    .text_color(if process.cpu_percent >= 1.0 {
+                                        theme::cpu()
+                                    } else {
+                                        theme::text_muted()
+                                    })
+                                    .child(format!("{:.1}%", process.cpu_percent)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(58.))
+                                    .text_right()
+                                    .font_family(theme::FONT_MONO)
+                                    .text_size(px(10.5))
+                                    .text_color(theme::text_muted())
+                                    .child(format_bytes_short(process.rss_bytes)),
+                            ),
+                    );
+                }
+            }
+
+            let card = div()
+                .id(eid("group-card", group.id))
+                .flex()
+                .flex_col()
+                .gap(px(11.))
+                .p(px(15.))
+                .rounded(px(14.))
+                .bg(theme::panel())
+                .border_1()
+                .border_color(theme::border_soft())
+                .hover(|style| style.border_color(color.opacity(0.45)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(icon_tile(&group.icon, color, 34., 17.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text())
+                                        .child(group.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .text_size(px(10.5))
+                                        .text_color(theme::text_muted())
+                                        .child(if group.is_dynamic {
+                                            "动态条件树"
+                                        } else {
+                                            "静态成员"
+                                        })
+                                        .child(dot(theme::text_faint(), 3.))
+                                        .child(if group.include_children {
+                                            "包含子进程"
+                                        } else {
+                                            "不含子进程"
+                                        })
+                                        .child(dot(theme::text_faint(), 3.))
+                                        .child(format!(
+                                            "{} 个条件/成员",
+                                            if group.is_dynamic {
+                                                group.condition.leaf_count()
+                                            } else {
+                                                group.members.len()
+                                            }
+                                        ))
+                                        .when(!referenced.is_empty(), |el| {
+                                            el.child(dot(theme::text_faint(), 3.))
+                                                .child(format!("引用 {} 条规则", referenced.len()))
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(eid("card-edit", group.id))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(28.))
+                                .h(px(28.))
+                                .rounded(px(8.))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(theme::surface_hi()))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_group_editor(Some(gid), window, cx);
+                                }))
+                                .child(icon("edit", 13.5, theme::text_muted())),
+                        )
+                        .child(
+                            div()
+                                .id(eid("card-delete", group.id))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px(28.))
+                                .h(px(28.))
+                                .rounded(px(8.))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(theme::danger().opacity(0.14)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_confirm_delete_group(gid, window, cx);
+                                }))
+                                .child(icon("trash", 13.5, theme::text_muted())),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .bg(theme::input())
+                        .border_1()
+                        .border_color(theme::border_soft())
+                        .child(icon("filter", 12., color.opacity(0.9)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_size(px(11.))
+                                .line_height(px(17.))
+                                .text_color(theme::text_dim())
+                                .child(summary),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(18.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .font_family(theme::FONT_MONO)
+                                        .text_size(px(15.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::text())
+                                        .child(count.to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme::text_muted())
+                                        .child("进程"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .font_family(theme::FONT_MONO)
+                                        .text_size(px(12.5))
+                                        .text_color(theme::cpu())
+                                        .child(format!("{cpu:.1}%")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme::text_muted())
+                                        .child("CPU"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .font_family(theme::FONT_MONO)
+                                        .text_size(px(12.5))
+                                        .text_color(theme::mem())
+                                        .child(format_bytes_short(mem)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme::text_muted())
+                                        .child("内存"),
+                                ),
+                        ),
+                )
+                .child(top)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .pt(px(2.))
+                        .child(
+                            div()
+                                .id(eid("card-open", group.id))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .h(px(28.))
+                                .px(px(9.))
+                                .rounded(px(8.))
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(color)
+                                .hover(|style| style.bg(color.opacity(0.12)))
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.select_group(gid, cx)),
+                                )
+                                .child(format!("查看 {count} 个进程"))
+                                .child(icon("chevron-right", 12., color)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(theme::text_faint())
+                                .child(if group.is_dynamic {
+                                    format!(
+                                        "布尔条件树 · {}",
+                                        if group.condition.negated {
+                                            "根取反"
+                                        } else {
+                                            "实时求值"
+                                        }
+                                    )
+                                } else {
+                                    "按可执行路径固定".into()
+                                }),
+                        ),
+                );
+            grid = grid.child(card);
+        }
+
+        // "New group" tile.
+        let add_tile = div()
+            .id("overview-add-tile")
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .min_h(px(206.))
+            .p(px(18.))
+            .rounded(px(14.))
+            .border_1()
+            .border_dashed()
+            .border_color(theme::border_strong())
+            .cursor_pointer()
+            .hover(|style| {
+                style
+                    .bg(theme::accent().opacity(0.05))
+                    .border_color(theme::accent().opacity(0.55))
+            })
+            .on_click(cx.listener(|this, _, window, cx| this.open_group_editor(None, window, cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(40.))
+                    .h(px(40.))
+                    .rounded(px(12.))
+                    .bg(theme::accent().opacity(0.12))
+                    .border_1()
+                    .border_color(theme::accent().opacity(0.25))
+                    .child(icon("plus", 19., theme::accent_hi())),
+            )
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text())
+                    .child("新建分组"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .line_height(px(17.))
+                    .text_color(theme::text_muted())
+                    .text_center()
+                    .child(
+                        "用 AND / OR / NOT 条件树、静态成员、规则库引用与分组嵌套，创建任意分类。",
+                    ),
+            );
+        grid = grid.child(add_tile);
+
+        content = content.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(9.))
+                .child(section_caption(&format!(
+                    "我的分组 · {}",
+                    self.groups.len()
+                )))
+                .child(grid),
+        );
+
+        div()
+            .id("overview-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .track_scroll(&self.overview_scroll)
+            .px(px(22.))
+            .py(px(16.))
+            .child(content)
+            .into_any_element()
+    }
+
+    // -----------------------------------------------------------------------
+    // Render: detail panel
+    // -----------------------------------------------------------------------
+
+    fn render_detail(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut panel = div()
+            .id("detail-scroll")
+            .flex()
+            .flex_col()
+            .w(px(DETAIL_WIDTH))
+            .h_full()
+            .flex_shrink_0()
+            .bg(theme::panel())
+            .border_l_1()
+            .border_color(theme::border_soft())
+            .overflow_y_scroll()
+            .track_scroll(&self.detail_scroll);
+
+        // Panel header.
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(16.))
+            .pt(px(14.))
+            .pb(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(icon("info", 14., theme::accent()))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_dim())
+                            .child("进程详情"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("close-detail")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(26.))
+                    .h(px(26.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::surface_hi()))
+                    .on_click(cx.listener(|this, _, _, cx| this.close_detail(cx)))
+                    .child(icon("x", 13., theme::text_muted())),
+            );
+        panel = panel.child(header);
+
+        let Some(selected_pid) = self.selected_pid else {
+            return panel
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(28.))
+                        .pt(px(70.))
+                        .text_center()
+                        .child(icon_tile("search", theme::text_muted(), 54., 25.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_dim())
+                                .child("选择一个进程"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .line_height(px(19.))
+                                .text_color(theme::text_muted())
+                                .child("点击任意进程，查看命令行、内存拆分与 cgroup，或将它快速加入自定义分组。"),
+                        )
+                        .child(
+                            div()
+                                .mt(px(10.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .w_full()
+                                .p(px(12.))
+                                .rounded(px(11.))
+                                .bg(theme::surface().opacity(0.65))
+                                .border_1()
+                                .border_color(theme::border_soft())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(icon("sparkles", 14., theme::accent()))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme::text_dim())
+                                                .child("分组提示"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .line_height(px(17.))
+                                        .text_color(theme::text_muted())
+                                        .child("在分组编辑器中，可以把“引用分组”放进条件树，成员变化会实时同步。"),
+                                ),
+                        ),
+                )
+                .into_any_element();
+        };
+
+        let Some(process) = self.find_process(selected_pid) else {
+            return panel
+                .child(
+                    div()
+                        .p(px(20.))
+                        .text_size(px(12.))
+                        .text_color(theme::text_muted())
+                        .child("进程已退出"),
+                )
+                .into_any_element();
+        };
+        let color = theme::kind_color(process.kind);
+
+        // Identity block.
+        let identity = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .px(px(16.))
+            .pb(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(11.))
+                    .child(icon_tile(theme::kind_icon(process.kind), color, 42., 20.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme::text())
+                                    .truncate()
+                                    .child(process.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .h(px(21.))
+                                            .px(px(7.))
+                                            .rounded(px(6.))
+                                            .bg(color.opacity(0.12))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(color)
+                                            .child(dot(color, 5.))
+                                            .child(process.kind.label()),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(theme::FONT_MONO)
+                                            .text_size(px(10.5))
+                                            .text_color(theme::text_muted())
+                                            .child(format!("PID {}", process.pid)),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .line_height(px(16.))
+                    .font_family(theme::FONT_MONO)
+                    .text_color(theme::text_muted())
+                    .child(if process.exe.is_empty() {
+                        "（无可执行路径）".into()
+                    } else {
+                        process.exe.clone()
+                    }),
+            );
+        panel = panel.child(identity);
+
+        // Quick stats 2x2.
+        let stat = |label: &'static str, value: String, sub: String, tint: Hsla| -> gpui::Div {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .flex_1()
+                .min_w(px(0.))
+                .p(px(10.))
+                .rounded(px(10.))
+                .bg(theme::surface().opacity(0.7))
+                .border_1()
+                .border_color(theme::border_soft())
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(theme::text_muted())
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .font_family(theme::FONT_MONO)
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tint)
+                        .child(value),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(theme::text_faint())
+                        .truncate()
+                        .child(sub),
+                )
+        };
+        let state_label = state_text(process.state);
+        let stats = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .px(px(16.))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(stat(
+                        "CPU 占用",
+                        format!("{:.1}%", process.cpu_percent),
+                        format!("{} 线程 · 单核为 100%", process.threads),
+                        if process.cpu_percent >= 50.0 {
+                            theme::rose()
+                        } else {
+                            theme::cpu()
+                        },
+                    ))
+                    .child(stat(
+                        "常驻内存 RSS",
+                        format_bytes_short(process.rss_bytes),
+                        format!("虚拟 {}", format_bytes_short(process.virtual_bytes)),
+                        theme::mem(),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(stat(
+                        "Nice / 状态",
+                        format!("{} · {}", process.nice, process.state),
+                        state_label.to_string(),
+                        theme::text(),
+                    ))
+                    .child(stat(
+                        "磁盘 I/O",
+                        format_rate(process.disk_read_bps + process.disk_write_bps),
+                        format!(
+                            "读 {} · 写 {}",
+                            format_rate(process.disk_read_bps),
+                            format_rate(process.disk_write_bps)
+                        ),
+                        theme::violet(),
+                    )),
+            );
+
+        // Selected process trend.
+        let trend = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .px(px(16.))
+            .pt(px(14.))
+            .child(section_caption("最近趋势"))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme::text_muted())
+                                            .child("CPU %"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(theme::FONT_MONO)
+                                            .text_size(px(10.))
+                                            .text_color(theme::cpu())
+                                            .child(format!("{:.1}", process.cpu_percent)),
+                                    ),
+                            )
+                            .child(div().h(px(32.)).w_full().child(line_chart(
+                                self.detail_cpu_hist.iter().copied().collect(),
+                                None,
+                                theme::cpu(),
+                                true,
+                                true,
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme::text_muted())
+                                            .child("内存 MB"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(theme::FONT_MONO)
+                                            .text_size(px(10.))
+                                            .text_color(theme::mem())
+                                            .child(format!(
+                                                "{:.0}",
+                                                process.rss_bytes as f64 / 1048576.0
+                                            )),
+                                    ),
+                            )
+                            .child(div().h(px(32.)).w_full().child(line_chart(
+                                self.detail_mem_hist.iter().map(|v| *v as f32).collect(),
+                                None,
+                                theme::mem(),
+                                true,
+                                true,
+                            ))),
+                    ),
+            );
+        panel = panel.child(stats).child(trend);
+
+        // Identity rows.
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(7.))
+                .px(px(16.))
+                .pt(px(16.))
+                .child(section_caption("身份与归属"))
+                .child(detail_row("父进程 PID", &process.ppid.to_string(), true))
+                .child(detail_row(
+                    "运行用户",
+                    &format!("{} ({})", process.user, process.uid),
+                    false,
+                ))
+                .child(detail_row(
+                    "进程状态",
+                    &format!("{} · {}", state_label, process.state),
+                    false,
+                ))
+                .child(detail_row(
+                    "启动时间",
+                    &format_start_time(process.start_time),
+                    true,
+                ))
+                .child(detail_row(
+                    "控制终端",
+                    if process.has_tty {
+                        "有（终端进程）"
+                    } else {
+                        "无"
+                    },
+                    false,
+                ))
+                .child(detail_row(
+                    "打开的文件描述符",
+                    &process
+                        .open_fds
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "无权限读取".into()),
+                    true,
+                )),
+        );
+
+        // Memory breakdown.
+        let pss = process.pss_bytes;
+        let mem_total_for_bar = (process.rss_bytes.max(1)) as f32;
+        let private_ratio = (process.private_bytes as f32 / mem_total_for_bar).clamp(0.0, 1.0);
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(7.))
+                .px(px(16.))
+                .pt(px(16.))
+                .child(section_caption("内存拆分"))
+                .child(
+                    div()
+                        .flex()
+                        .w_full()
+                        .h(px(7.))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .bg(theme::surface_hi())
+                        .child(div().h_full().w(px(200. * private_ratio)).bg(theme::mem()))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(px(200. * (1.0 - private_ratio)))
+                                .bg(theme::blue().opacity(0.7)),
+                        ),
+                )
+                .child(detail_row(
+                    "常驻内存 RSS",
+                    &format_bytes(process.rss_bytes),
+                    true,
+                ))
+                .child(detail_row(
+                    "比例内存 PSS",
+                    &pss.map(format_bytes).unwrap_or_else(|| "正在采样…".into()),
+                    true,
+                ))
+                .child(detail_row(
+                    "私有内存",
+                    &format_bytes(process.private_bytes),
+                    true,
+                ))
+                .child(detail_row(
+                    "共享内存",
+                    &format_bytes(process.shared_bytes),
+                    true,
+                ))
+                .child(detail_row(
+                    "虚拟内存",
+                    &format_bytes(process.virtual_bytes),
+                    true,
+                ))
+                .child(detail_row(
+                    "交换占用",
+                    &process
+                        .swap_bytes
+                        .map(format_bytes)
+                        .unwrap_or_else(|| "—".into()),
+                    true,
+                )),
+        );
+
+        // Command line & cgroup.
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(7.))
+                .px(px(16.))
+                .pt(px(16.))
+                .child(section_caption("命令行与 cgroup"))
+                .child(code_block(if process.cmdline.is_empty() {
+                    "（内核线程或无法读取命令行）".into()
+                } else {
+                    process.cmdline.clone()
+                }))
+                .child(code_block(if process.cgroup.is_empty() {
+                    "（无 cgroup 信息）".into()
+                } else {
+                    process.cgroup.clone()
+                })),
+        );
+
+        // Add-to-group list.
+        let mut group_actions = div().flex().flex_col().gap(px(6.));
+        if self.groups.is_empty() {
+            group_actions = group_actions.child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(18.))
+                    .text_color(theme::text_muted())
+                    .child("还没有自定义分组。新建一个，把这个进程直接加入。"),
+            );
+        }
+        for group in &self.groups {
+            let gid = group.id;
+            let pid = process.pid;
+            let is_member = self
+                .memberships
+                .get(&gid)
+                .map(|set| set.contains(&pid))
+                .unwrap_or(false);
+            let gcolor = theme::group_icon_color(&group.icon);
+            let action = if is_member {
+                div()
+                    .id(eid("member-check", group.id))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(25.))
+                    .px(px(8.))
+                    .rounded(px(7.))
+                    .bg(gcolor.opacity(0.10))
+                    .text_size(px(10.5))
+                    .text_color(gcolor)
+                    .child(icon("check", 11., gcolor))
+                    .child("已匹配")
+            } else {
+                div()
+                    .id(eid("add-to-group", group.id))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(25.))
+                    .px(px(8.))
+                    .rounded(px(7.))
+                    .bg(theme::surface_hi())
+                    .border_1()
+                    .border_color(theme::border())
+                    .cursor_pointer()
+                    .text_size(px(10.5))
+                    .text_color(theme::text_dim())
+                    .hover(|style| {
+                        style
+                            .bg(gcolor.opacity(0.16))
+                            .border_color(gcolor.opacity(0.4))
+                            .text_color(gcolor)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.add_process_to_group(gid, pid, cx);
+                    }))
+                    .child(icon("plus", 11., theme::text_muted()))
+                    .child("加入")
+            };
+            group_actions = group_actions.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(32.))
+                    .pl(px(6.))
+                    .child(icon(&group.icon, 13., gcolor))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(theme::text_dim())
+                            .child(group.name.clone()),
+                    )
+                    .child(action),
+            );
+        }
+        let pid = process.pid;
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .px(px(16.))
+                .py(px(16.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(section_caption("加入自定义分组"))
+                        .child(
+                            div()
+                                .id("detail-new-group")
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .h(px(25.))
+                                .px(px(8.))
+                                .rounded(px(7.))
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .text_color(theme::accent_hi())
+                                .hover(|style| style.bg(theme::accent().opacity(0.12)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_group_editor_for_process(pid, window, cx)
+                                }))
+                                .child(icon("plus", 11., theme::accent_hi()))
+                                .child("新建并加入"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .line_height(px(16.))
+                        .text_color(theme::text_muted())
+                        .child("动态分组会追加一条“名称包含”条件；静态分组会固定此可执行文件。"),
+                )
+                .child(group_actions),
+        );
+
+        // Bottom padding.
+        panel.child(div().h(px(16.))).into_any_element()
+    }
+
+    // -----------------------------------------------------------------------
+    // Render: overlays (modals / picker / toast)
+    // -----------------------------------------------------------------------
+
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(debug_assertions)]
+        if !self.debug_env_applied {
+            self.debug_env_applied = true;
+            self.apply_debug_env(window, cx);
+        }
+        self.ensure_editor_inputs(cx);
+
+        let main_area = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .child(self.render_header(cx))
+            .child(self.render_metrics())
+            .when(self.view == MainView::List, |el| {
+                el.child(self.render_table_toolbar(cx))
+                    .child(self.render_list(cx))
+            })
+            .when(self.view == MainView::Overview, |el| {
+                el.child(self.render_overview(cx))
+            });
+
+        let workspace = div()
+            .flex()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .h_full()
+            .overflow_hidden()
+            .child(main_area)
+            .when(self.detail_open, |el| el.child(self.render_detail(cx)));
+
+        let mut root = div()
+            .id("tuxlens-root")
+            .relative()
+            .flex()
+            .size_full()
+            .track_focus(&self.root_focus)
+            .bg(theme::bg())
+            .text_color(theme::text())
+            .font_family(theme::FONT_SANS)
+            .text_size(px(13.))
+            .line_height(px(20.))
+            .overflow_hidden()
+            .on_key_down(cx.listener(Self::handle_root_key_down))
+            .child(self.render_sidebar(cx))
+            .child(workspace);
+
+        // Only one full-window overlay is attached at a time.  When an option
+        // picker is open it replaces the editor overlay visually; the editor
+        // state stays alive underneath and returns as soon as a choice is made
+        // (or the picker is dismissed).
+        if self.picker.is_some() {
+            if let Some(picker) = self.render_picker(window, cx) {
+                root = root.child(picker);
+            }
+        } else if let Some(modal) = self.render_modal(window, cx) {
+            root = root.child(modal);
+        }
+        if let Some(toast) = &self.toast {
+            let toast_color = toast.color;
+            root = root.child(
+                div()
+                    .absolute()
+                    .bottom(px(22.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(14.))
+                            .py(px(9.))
+                            .rounded_full()
+                            .bg(theme::surface_hi())
+                            .border_1()
+                            .border_color(theme::border_strong())
+                            .shadow_lg()
+                            .child(dot(toast_color, 7.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text())
+                                    .child(toast.message.clone()),
+                            ),
+                    ),
+            );
+        }
+        root
+    }
+}
+
+impl Focusable for TuxLensApp {
+    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
+        self.root_focus.clone()
+    }
+}
+
+impl Render for TuxLensApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        TuxLensApp::render(self, window, cx)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Free helpers
+// ---------------------------------------------------------------------------
+
+pub fn bind_text_input_keys(cx: &mut gpui::App) {
+    cx.bind_keys([
+        KeyBinding::new("backspace", Backspace, None),
+        KeyBinding::new("delete", Delete, None),
+        KeyBinding::new("left", Left, None),
+        KeyBinding::new("right", Right, None),
+        KeyBinding::new("shift-left", SelectLeft, None),
+        KeyBinding::new("shift-right", SelectRight, None),
+        KeyBinding::new("ctrl-a", SelectAll, None),
+        KeyBinding::new("ctrl-v", Paste, None),
+        KeyBinding::new("ctrl-c", CopyAction, None),
+        KeyBinding::new("ctrl-x", Cut, None),
+        KeyBinding::new("home", Home, None),
+        KeyBinding::new("end", End, None),
+        KeyBinding::new("ctrl-shift-u", ShowCharacterPalette, None),
+    ]);
+}
+
+pub fn build_text_input(
+    cx: &mut Context<TuxLensApp>,
+    placeholder: impl Into<SharedString>,
+    initial: impl Into<SharedString>,
+    binding: InputBinding,
+    submit: InputSubmit,
+) -> Entity<TextInput> {
+    let app = cx.entity();
+    let placeholder: SharedString = placeholder.into();
+    let initial: SharedString = initial.into();
+    cx.new(|cx| {
+        let app_change = app.clone();
+        let binding_for_change = binding.clone();
+        let on_change: TextCallback = Rc::new(move |text: &str, _window, cx| {
+            let text = text.to_string();
+            let binding = binding_for_change.clone();
+            app_change.update(cx, |this, cx| this.handle_input_change(binding, &text, cx));
+        });
+        let on_submit: Option<TextCallback> = if matches!(submit, InputSubmit::None) {
+            None
+        } else {
+            let app_submit = app.clone();
+            Some(Rc::new(move |_text: &str, window, cx| {
+                app_submit.update(cx, |this, cx| this.handle_input_submit(submit, window, cx));
+            }))
+        };
+        TextInput::new(cx, placeholder, initial, Some(on_change), on_submit)
+    })
+}
+
+fn spawn_snapshot_poller(cx: &mut Context<TuxLensApp>, rx: Receiver<SystemSnapshot>) -> Task<()> {
+    cx.spawn(async move |this, cx| {
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(160))
+                .await;
+            let mut latest: Option<SystemSnapshot> = None;
+            while let Ok(snapshot) = rx.try_recv() {
+                latest = Some(snapshot);
+            }
+            let result = this.update(cx, |this, cx| {
+                let toast_changed = this.clear_expired_toast();
+                if let Some(snapshot) = latest {
+                    if !this.paused {
+                        this.on_snapshot(snapshot, cx);
+                    }
+                } else if toast_changed {
+                    cx.notify();
+                }
+            });
+            if result.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+fn sampler_loop(
+    detail_pid: Arc<Mutex<Option<u32>>>,
+    snap_tx: Sender<SystemSnapshot>,
+    wake_rx: Receiver<()>,
+) {
+    let mut collector = Collector::new();
+    let mut first = true;
+    loop {
+        let detail = *detail_pid.lock().unwrap();
+        let snapshot = collector.sample(detail);
+        if snap_tx.send(snapshot).is_err() {
+            break;
+        }
+        let wait = if first {
+            Duration::from_millis(280)
+        } else {
+            Duration::from_millis(1000)
+        };
+        first = false;
+        match wake_rx.recv_timeout(wait) {
+            Ok(()) => {
+                // Drain extra wake-ups, then sample immediately.
+                while wake_rx.try_recv().is_ok() {}
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+fn kind_rank(kind: ProcessKind) -> u8 {
+    match kind {
+        ProcessKind::Kernel => 0,
+        ProcessKind::System => 1,
+        ProcessKind::Desktop => 2,
+        ProcessKind::Service => 3,
+        ProcessKind::Other => 4,
+    }
+}
+
+/// Build a stable GPUI element id from a prefix and any displayable key.
+pub fn eid(prefix: &str, key: impl std::fmt::Display) -> SharedString {
+    format!("{prefix}-{key}").into()
+}
+
+fn section_caption(label: &str) -> AnyElement {
+    div()
+        .text_size(px(10.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme::text_muted())
+        .child(label.to_string())
+        .into_any_element()
+}
+
+fn state_text(state: char) -> &'static str {
+    match state {
+        'R' => "运行中",
+        'S' => "可中断睡眠",
+        'D' => "不可中断睡眠",
+        'T' | 't' => "已停止",
+        'Z' => "僵尸",
+        'I' => "空闲",
+        'X' | 'x' => "已退出",
+        _ => "未知",
+    }
+}
+
+fn detail_row(label: &str, value: &str, mono: bool) -> AnyElement {
+    let mut value_el = div()
+        .text_size(px(11.5))
+        .text_color(theme::text_dim())
+        .text_right()
+        .child(value.to_string());
+    if mono {
+        value_el = value_el.font_family(theme::FONT_MONO).text_size(px(10.8));
+    }
+    div()
+        .flex()
+        .items_start()
+        .justify_between()
+        .gap(px(12.))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(11.5))
+                .text_color(theme::text_muted())
+                .child(label.to_string()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .justify_end()
+                .child(value_el),
+        )
+        .into_any_element()
+}
+
+fn code_block(text: String) -> AnyElement {
+    div()
+        .w_full()
+        .p(px(9.))
+        .rounded(px(8.))
+        .bg(theme::input())
+        .border_1()
+        .border_color(theme::border_soft())
+        .font_family(theme::FONT_MONO)
+        .text_size(px(10.2))
+        .line_height(px(16.))
+        .text_color(theme::text_dim())
+        .child(text)
+        .into_any_element()
+}
+
+/// Card shell for the four system metric cards.
+fn metric_card(
+    id: &'static str,
+    label: &'static str,
+    icon_color: Hsla,
+    value: &str,
+    detail: &str,
+    value_color: Hsla,
+    footer: gpui::Div,
+) -> Stateful<gpui::Div> {
+    let icon_name = match id {
+        "cpu" => "cpu",
+        "memory" => "memory",
+        "network" => "network",
+        _ => "activity",
+    };
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .gap(px(7.))
+        .w_full()
+        .h(px(124.))
+        .p(px(13.))
+        .rounded(px(14.))
+        .bg(theme::panel())
+        .border_1()
+        .border_color(theme::border_soft())
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(icon_tile(icon_name, icon_color, 26., 14.))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::text_dim())
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .font_family(theme::FONT_MONO)
+                        .text_size(px(18.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(value_color)
+                        .child(value.to_string()),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(theme::text_muted())
+                .truncate()
+                .child(detail.to_string()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .justify_end()
+                .child(footer),
+        )
+}
+
+fn collect_text_value_nodes(node: &ConditionNode, out: &mut Vec<(Uuid, String)>) {
+    match &node.kind {
+        NodeKind::Rule { rule } => {
+            if matches!(rule.kind.value_mode(), ValueMode::Text | ValueMode::Number) {
+                out.push((node.id, rule.value.clone()));
+            }
+        }
+        NodeKind::Group { children, .. } => {
+            for child in children {
+                collect_text_value_nodes(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn build_candidates(processes: &[ProcessInfo]) -> Vec<AppCandidate> {
+    let mut map: HashMap<String, AppCandidate> = HashMap::new();
+    for process in processes {
+        if process.kind == ProcessKind::Kernel {
+            continue;
+        }
+        if process.exe.is_empty() && process.name.is_empty() {
+            continue;
+        }
+        let member = process.member();
+        match map.get_mut(&member.id) {
+            Some(existing) => existing.count += 1,
+            None => {
+                map.insert(
+                    member.id.clone(),
+                    AppCandidate {
+                        id: member.id,
+                        name: process.name.clone(),
+                        path: process.exe.clone(),
+                        count: 1,
+                        kind: process.kind,
+                    },
+                );
+            }
+        }
+    }
+    let mut list: Vec<AppCandidate> = map.into_values().collect();
+    list.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    list
+}

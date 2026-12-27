@@ -1,0 +1,4 @@
+/target
+/sample
+*.png.tmp
+.DS_Store
