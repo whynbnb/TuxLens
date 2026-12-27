@@ -22,7 +22,7 @@
 - **分组总览** — 展示每个分类和自定义分组的进程数、CPU / 内存合计、条件摘要与 Top 进程。
 - **从详情建组** — 把选中进程加入已有分组，或直接新建一个预填规则的分组。
 - **持久化** — 分组与规则库原子写入 `~/.config/tuxlens/groups.json`，外观与语言偏好写入 `~/.config/tuxlens/settings.json`；首次启动按当前界面语言载入四个可编辑的示例分组。
-- **Linux 桌面集成** — Wayland / X11 窗口、应用图标、`.desktop` 菜单项以及当前用户安装脚本。
+- **Linux 桌面集成与打包** — 反向域名应用 ID `me.whynbnb.tuxlens` 统一用于 Wayland / X11 窗口、`.desktop` 菜单项、图标与 AppStream 元数据；提供当前用户安装脚本以及 AppImage、`.deb`、pacman 发布构建。
 
 ## 30 秒了解自定义分组
 
@@ -54,11 +54,21 @@ cargo test
 cargo build --release
 ./target/release/tuxlens
 
-# 安装到当前用户（二进制 + 图标 + 桌面菜单项）
+# 安装到当前用户（二进制 + 图标 + 桌面菜单项 + AppStream 元数据，无需 root）
 ./packaging/install.sh
+
+# 在 dist/ 中构建发布包（AppImage、.deb、pacman 包与 SHA256SUMS）
+./packaging/build-release.sh
 ```
 
-`install.sh` 会安装到 `~/.local/bin/tuxlens`、`~/.local/share/applications/tuxlens.desktop` 与 hicolor 图标目录；请确保 `~/.local/bin` 在 `PATH` 中。
+`install.sh` 会安装到 `~/.local/bin/tuxlens`，并以应用 ID `me.whynbnb.tuxlens` 注册到 `~/.local/share`（`applications/me.whynbnb.tuxlens.desktop`、`icons/hicolor/256x256/apps/me.whynbnb.tuxlens.png`、`metainfo/me.whynbnb.tuxlens.metainfo.xml`）；请确保 `~/.local/bin` 在 `PATH` 中。
+
+### 打包与发布
+
+- **应用 ID：** `me.whynbnb.tuxlens` 同时用于 Wayland `app_id`、X11 `WM_CLASS`、桌面文件名、`StartupWMClass`、图标名与 AppStream ID，使 KDE、GNOME 等桌面能把主窗口与设置窗口正确归到同一个应用下。
+- **一次构建全部格式：** `./packaging/build-release.sh` 会在 `dist/` 生成 `me.whynbnb.tuxlens-<版本>-x86_64.AppImage`、`me.whynbnb.tuxlens_<版本>-1_amd64.deb`、`me.whynbnb.tuxlens-<版本>-1-x86_64.pkg.tar.zst` 与 `SHA256SUMS`。可用 `--formats appimage,deb` 选择格式，或 `--skip-build` 复用 `target/release/tuxlens`。
+- **单独构建：** `packaging/build-appimage.sh`（缺少 `appimagetool` 时自动下载到 `target/tools/`）、`packaging/build-deb.sh`（有 `dpkg-deb` 时优先使用，否则回退到 `ar` + `tar`）、`packaging/build-pacman.sh`（通过 `makepkg` 与 `packaging/arch/PKGBUILD` 打包，不能以 root 运行）。
+- **CI 发布：** 推送 `v*` 标签会触发 `.github/workflows/release.yml`：在 Ubuntu 上构建 AppImage 与 `.deb`，在 Arch 容器中构建 pacman 包，并把全部产物与校验和发布到 GitHub Release。对外分发 `.deb` / AppImage 时建议使用 CI 产物：在当前 Arch 主机上本地构建的二进制依赖该主机较新的 glibc。
 
 ## 文档
 

@@ -1020,7 +1020,7 @@ impl TuxLensApp {
                 kind: WindowKind::Dialog,
                 is_resizable: false,
                 is_minimizable: false,
-                app_id: Some("tuxlens".into()),
+                app_id: Some(crate::APP_ID.into()),
                 focus: true,
                 icon: crate::window_icon(),
                 window_min_size: Some(size(px(600.), px(640.))),

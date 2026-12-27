@@ -30,8 +30,9 @@ src/
   app.rs               应用状态、采样 / 轮询、顶栏、指标、列表、总览、详情面板、设置窗口句柄、快捷键
   app/modals.rs        分组编辑器（条件树 + 静态成员）、规则库、规则编辑器、删除确认、选项选择器、语言实时刷新
 assets/icons/*.svg     内嵌图标，通过 currentColor 着色
-assets/tuxlens*.svg/png 应用图标
-packaging/             tuxlens.desktop 与 install.sh
+assets/tuxlens*.svg/png 应用图标（assets/tuxlens.png 为内嵌与打包使用的图标）
+packaging/             me.whynbnb.tuxlens.desktop、AppStream 元数据、install.sh、发布 / 打包脚本与 arch/PKGBUILD
+.github/workflows/     标签触发的发布流程（AppImage、.deb、pacman）
 docs/                  双语手册（本文件 + features）与截图
 ```
 
@@ -317,8 +318,19 @@ cargo test                    # 33 个单元测试
 cargo check                   # 无 warning
 cargo build --release         # 优化构建：target/release/tuxlens
 ./packaging/install.sh        # 构建并安装到当前用户
+./packaging/build-release.sh  # 在 dist/ 生成 AppImage + .deb + pacman 包
 ```
 
+### 打包与桌面集成
+
+- **应用 ID。** `APP_ID = "me.whynbnb.tuxlens"`（`src/main.rs`）会作为 `app_id` 传给两个 GPUI 窗口。GPUI 将其映射为 Wayland `xdg_toplevel.set_app_id` 与 X11 `WM_CLASS`（instance 与 class）。同一个字符串还用于桌面文件名（`packaging/me.whynbnb.tuxlens.desktop`）、其 `StartupWMClass` / `Icon`、hicolor 图标（`me.whynbnb.tuxlens.png`）与 AppStream 组件（`packaging/me.whynbnb.tuxlens.metainfo.xml`）。因此 KDE / GNOME 能把主窗口与设置窗口归到同一应用，并正确解析启动器图标。可执行文件仍名为 `tuxlens`（`Exec=tuxlens`），配置目录仍为 `~/.config/tuxlens`。
+- **统一安装内容。** 各格式都会安装同一棵目录树：`/usr/bin/tuxlens`、`/usr/share/applications/me.whynbnb.tuxlens.desktop`、`/usr/share/icons/hicolor/256x256/apps/me.whynbnb.tuxlens.png`、`/usr/share/metainfo/me.whynbnb.tuxlens.metainfo.xml` 与 `/usr/share/licenses/me.whynbnb.tuxlens/LICENSE`（见 `packaging/common.sh` 中的 `stage_common_tree`）。面向当前用户的 `install.sh` 会把对应文件安装到 `~/.local`，并清理旧版本遗留的 `tuxlens.desktop` / `tuxlens.png`。
+- **构建格式。** `packaging/build-release.sh [--formats appimage,deb,pacman] [--skip-build]` 先执行一次 `cargo build --release --locked`，再调用：
+  - `build-appimage.sh` — 组装 `TuxLens.AppDir`（根目录桌面文件、图标、`.DirIcon`、`AppRun -> usr/bin/tuxlens`），并调用 `appimagetool`（不存在时自动下载到 `target/tools/appimagetool-<arch>.AppImage`，使用 `--appimage-extract-and-run` 运行，因此不需要 FUSE）生成 `dist/me.whynbnb.tuxlens-<版本>-<架构>.AppImage`。
+  - `build-deb.sh` — 准备安装内容、`DEBIAN/control`、`md5sums`、`postinst` / `postrm`（刷新桌面、图标与 AppStream 缓存）以及 `/usr/share/doc/me.whynbnb.tuxlens/copyright`；优先用 `dpkg-deb --root-owner-group` 打包，否则用 `ar` 生成包含 `debian-binary`、`control.tar.xz` 与 `data.tar.xz` 的归档。输出：`dist/me.whynbnb.tuxlens_<版本>-<rel>_<架构>.deb`。
+  - `build-pacman.sh` — 把安装内容放到 `packaging/arch/PKGBUILD` 旁，替换 `pkgver` / `pkgrel` / `arch`，以普通用户身份运行 `makepkg --force --noconfirm --cleanbuild` 并设置 `PKGDEST=dist`。输出：`dist/me.whynbnb.tuxlens-<版本>-<rel>-<架构>.pkg.tar.zst`。运行时依赖为 `glibc`、`gcc-libs`、`libxcb`、`libxkbcommon`、`libxkbcommon-x11`、`libglvnd`、`vulkan-icd-loader` 与 `wayland`；该包 `provides` / `conflicts` `tuxlens`。
+  - 脚本最后写入 `dist/SHA256SUMS`。可用环境变量 `VERSION`、`PKGREL` 覆盖 `Cargo.toml` 中的版本与打包修订号（默认 `1`）。升级版本时请同步 `Cargo.toml` 版本、`packaging/me.whynbnb.tuxlens.metainfo.xml` 的 `<release>` 条目以及 `packaging/arch/PKGBUILD` 的默认值。
+- **CI 流程。** `.github/workflows/release.yml` 由 `v*` 标签触发：Ubuntu 24.04 任务校验桌面文件与 AppStream 元数据后构建 AppImage 和 `.deb`；`archlinux:base-devel` 容器任务以非 root 用户构建 pacman 包；最终任务合并两组产物、重新生成 `SHA256SUMS` 并上传到 GitHub Release。在 Ubuntu 而不是 Arch 上构建 `.deb` / AppImage，可使它们的 glibc 需求保持在 runner 的基线版本。
 测试覆盖：通配符匹配、后代展开、硬排除、`OR` 下取反的正向包含、分组引用与循环、规则库引用与实时同步、内置分类、静态分组、加入进程语义（包括取反根下重复叶子）、空条件组 / 取反空组、失效引用、搜索语法与大小解析、JSON 往返（包括节点引用字段的 camelCase）、持久化清洗、设置序列化与偏好解析、KDE/GTK 主题检测与区域语言回退、`/proc` stat 解析、CPU 差分、磁盘过滤、分类示例与 meminfo 解析。
 
 ### Debug 演示钩子
@@ -352,7 +364,7 @@ Debug 构建（`debug_assertions`）支持环境变量 `TUXLENS_DEMO`，在启�
 - **为什么失效引用视为真空？** 若把缺失的分组引用当成明确条件，删除分组后 `NOT (已删除分组)` 会匹配所有进程。让缺失引用真空化可以让删除行为更可预测，并在条件摘要中显示“已失效的分组引用”。
 - **为什么界面不创建组合型自定义规则？** 数据模型支持 `SavedRuleContent::Condition`（内置分类正在使用），而“引用分组”已经提供了可复用的布尔条件树，无需第二套嵌套机制。未来若增加界面入口，不需要修改数据结构。
 - **为什么主题和语言用全局状态？** 所有视图本来就每一帧从 `theme::*()` 和 `i18n::tr` 重新构建元素树。一对进程级原子变量（当前调色板 + 当前语言）避免了把上下文对象穿透到数百个现有辅助函数与闭包中；切换主题或语言只需替换原子值并通知窗口。设置窗口通过 `theme::preview_palette` 预览两套调色板，而不改变当前生效主题。
-- **为什么用独立窗口而不是再加一层弹窗？** 主窗口已经有弹窗、选择器与 Toast 叠加层；真正的第二个 GPUI 窗口（`WindowKind::Dialog`，与主窗口使用相同的 `app_id = tuxlens`）让设置保持独立，用户可以实时看到背后主窗口换色、换语言，并且由 `TuxLensApp::settings_window` 记录句柄，使顶栏按钮能把已打开的设置窗口重新带到前台。
+- **为什么用独立窗口而不是再加一层弹窗？** 主窗口已经有弹窗、选择器与 Toast 叠加层；真正的第二个 GPUI 窗口（`WindowKind::Dialog`，与主窗口使用相同的 `app_id = me.whynbnb.tuxlens`）让设置保持独立，用户可以实时看到背后主窗口换色、换语言，并且由 `TuxLensApp::settings_window` 记录句柄，使顶栏按钮能把已打开的设置窗口重新带到前台。
 - **界面语言** — 简体中文与英文是一等界面语言；不支持的系统区域设置回退英文。内置内容实时切换，用户输入的名称保持原文。新增语言需要扩展 `i18n::Language`，并在 `tr`/`tf!` 中提供对应分支；当前的双语辅助形式让调用点保持简洁。
 
 ## 许可

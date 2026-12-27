@@ -1,0 +1,97 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    name: AppImage + deb (Ubuntu)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-release
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake pkg-config \
+            libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-xkb-dev \
+            libx11-xcb-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libwayland-dev libfontconfig1-dev libvulkan-dev \
+            squashfs-tools desktop-file-utils appstream
+
+      - name: Validate desktop entry and AppStream metadata
+        run: |
+          desktop-file-validate packaging/me.whynbnb.tuxlens.desktop
+          appstreamcli validate --no-net packaging/me.whynbnb.tuxlens.metainfo.xml
+
+      - name: Build AppImage and .deb
+        run: ./packaging/build-release.sh --formats appimage,deb
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: dist/*
+          if-no-files-found: error
+
+  pacman:
+    name: pacman package (Arch)
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:base-devel
+      options: --user root
+    steps:
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            git rust clang cmake pkgconf zstd \
+            libxcb libxkbcommon libxkbcommon-x11 wayland \
+            fontconfig freetype2 vulkan-icd-loader libglvnd
+
+      - uses: actions/checkout@v4
+
+      - name: Build pacman package
+        run: |
+          useradd -m builder
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+          su -s /bin/bash - builder -c "cd '$GITHUB_WORKSPACE' && ./packaging/build-release.sh --formats pacman"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch-package
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [linux, pacman]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          cd dist
+          rm -f SHA256SUMS
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true

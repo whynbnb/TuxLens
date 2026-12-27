@@ -28,6 +28,11 @@ use gpui_platform::application;
 
 use crate::assets::Assets;
 
+/// Reverse-DNS application ID shared by Wayland `app_id`, X11 `WM_CLASS`,
+/// the desktop entry and icon names so desktop environments group windows,
+/// launchers and notifications under the same application.
+pub(crate) const APP_ID: &str = "me.whynbnb.tuxlens";
+
 /// Window icon shared by the main window and the settings dialog. X11 uses it
 /// directly; Wayland desktops pick up the installed `.desktop` icon.
 pub(crate) fn window_icon() -> Option<Arc<image::RgbaImage>> {
@@ -68,7 +73,7 @@ fn main() {
                     ),
                     ..Default::default()
                 }),
-                app_id: Some("tuxlens".into()),
+                app_id: Some(APP_ID.into()),
                 focus: true,
                 icon,
                 window_min_size: Some(size(px(1340.), px(720.))),

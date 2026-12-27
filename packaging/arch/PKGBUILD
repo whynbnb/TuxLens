@@ -1,0 +1,36 @@
+# Maintainer: 0x574859 <Hex574859@outlook.com>
+# Built by packaging/build-pacman.sh (or packaging/build-release.sh), which
+# stages the release binary and desktop files next to this file in a temporary
+# directory and substitutes pkgver/pkgrel/arch.
+pkgname=me.whynbnb.tuxlens
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Linux-only resource viewer with composable custom process groups"
+arch=('x86_64')
+url="https://github.com/whynbnb/tuxlens"
+license=('MIT')
+depends=('glibc' 'gcc-libs' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'libglvnd' 'vulkan-icd-loader' 'wayland')
+optdepends=('ttf-font: system fonts for the interface')
+provides=('tuxlens')
+conflicts=('tuxlens')
+options=(!strip !debug)
+source=(
+    'tuxlens'
+    'me.whynbnb.tuxlens.desktop'
+    'me.whynbnb.tuxlens.png'
+    'me.whynbnb.tuxlens.metainfo.xml'
+    'LICENSE'
+)
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+
+package() {
+    install -Dm755 "$srcdir/tuxlens" "$pkgdir/usr/bin/tuxlens"
+    install -Dm644 "$srcdir/me.whynbnb.tuxlens.desktop" \
+        "$pkgdir/usr/share/applications/me.whynbnb.tuxlens.desktop"
+    install -Dm644 "$srcdir/me.whynbnb.tuxlens.png" \
+        "$pkgdir/usr/share/icons/hicolor/256x256/apps/me.whynbnb.tuxlens.png"
+    install -Dm644 "$srcdir/me.whynbnb.tuxlens.metainfo.xml" \
+        "$pkgdir/usr/share/metainfo/me.whynbnb.tuxlens.metainfo.xml"
+    install -Dm644 "$srcdir/LICENSE" \
+        "$pkgdir/usr/share/licenses/me.whynbnb.tuxlens/LICENSE"
+}

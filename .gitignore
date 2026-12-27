@@ -1,4 +1,8 @@
 /target
 /sample
+/dist
+/packaging/arch/pkg
+/packaging/arch/src
+/packaging/arch/*.pkg.tar.*
 *.png.tmp
 .DS_Store

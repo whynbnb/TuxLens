@@ -30,8 +30,9 @@ src/
   app.rs               Application state, sampler/poller, header, metrics, list, overview, detail panel, settings window handle, shortcuts
   app/modals.rs        Group editor (condition tree + static member picker), rule library, rule editor, delete confirm, option picker, live language refresh
 assets/icons/*.svg     Embedded icons, tinted through currentColor
-assets/tuxlens*.svg/png App icon
-packaging/             tuxlens.desktop, install.sh
+assets/tuxlens*.svg/png App icon (assets/tuxlens.png is the embedded/packaged icon)
+packaging/             me.whynbnb.tuxlens.desktop, AppStream metainfo, install.sh, release/package builders, arch/PKGBUILD
+.github/workflows/     Tag-triggered release workflow (AppImage, .deb, pacman)
 docs/                  Bilingual manual (this file + features) and screenshots
 ```
 
@@ -316,7 +317,19 @@ cargo test                    # 33 unit tests
 cargo check                   # warning-free
 cargo build --release         # optimized binary at target/release/tuxlens
 ./packaging/install.sh        # build + install for the current user
+./packaging/build-release.sh  # AppImage + .deb + pacman package into dist/
 ```
+
+### Packaging & desktop integration
+
+- **Application ID.** `APP_ID = "me.whynbnb.tuxlens"` (`src/main.rs`) is passed as `app_id` to both GPUI windows. GPUI maps it to the Wayland `xdg_toplevel.set_app_id` and to X11 `WM_CLASS` (instance and class). The same string names the desktop entry (`packaging/me.whynbnb.tuxlens.desktop`), its `StartupWMClass` / `Icon`, the hicolor icon (`me.whynbnb.tuxlens.png`) and the AppStream component (`packaging/me.whynbnb.tuxlens.metainfo.xml`). KDE / GNOME therefore group the main and settings windows and resolve the correct launcher icon. The executable stays `tuxlens` (`Exec=tuxlens`) and config files remain under `~/.config/tuxlens`.
+- **Shared payload.** Every package installs the same tree: `/usr/bin/tuxlens`, `/usr/share/applications/me.whynbnb.tuxlens.desktop`, `/usr/share/icons/hicolor/256x256/apps/me.whynbnb.tuxlens.png`, `/usr/share/metainfo/me.whynbnb.tuxlens.metainfo.xml` and `/usr/share/licenses/me.whynbnb.tuxlens/LICENSE` (`stage_common_tree` in `packaging/common.sh`). The per-user `install.sh` installs the equivalent files under `~/.local` and removes stale `tuxlens.desktop` / `tuxlens.png` files from older installs.
+- **Formats.** `packaging/build-release.sh [--formats appimage,deb,pacman] [--skip-build]` runs `cargo build --release --locked` once, then delegates to:
+  - `build-appimage.sh` — creates `TuxLens.AppDir` (root desktop file, icon, `.DirIcon`, `AppRun -> usr/bin/tuxlens`) and runs `appimagetool` (auto-downloaded to `target/tools/` as `appimagetool-<arch>.AppImage` if absent, run with `--appimage-extract-and-run` so FUSE is not required) to produce `dist/me.whynbnb.tuxlens-<version>-<arch>.AppImage`.
+  - `build-deb.sh` — stages the payload plus `DEBIAN/control`, `md5sums`, `postinst`/`postrm` (refresh desktop, icon and AppStream caches) and `/usr/share/doc/me.whynbnb.tuxlens/copyright`; builds with `dpkg-deb --root-owner-group` when present and otherwise writes an `ar` archive containing `debian-binary`, `control.tar.xz` and `data.tar.xz`. Output: `dist/me.whynbnb.tuxlens_<version>-<rel>_<arch>.deb`.
+  - `build-pacman.sh` — stages the payload next to `packaging/arch/PKGBUILD`, substitutes `pkgver` / `pkgrel` / `arch`, and runs `makepkg --force --noconfirm --cleanbuild` as a normal user with `PKGDEST=dist`. Output: `dist/me.whynbnb.tuxlens-<version>-<rel>-<arch>.pkg.tar.zst`. Runtime dependencies are `glibc`, `gcc-libs`, `libxcb`, `libxkbcommon`, `libxkbcommon-x11`, `libglvnd`, `vulkan-icd-loader` and `wayland`; the package provides/conflicts `tuxlens`.
+  - The script finishes by writing `dist/SHA256SUMS`. `VERSION` and `PKGREL` environment variables can override the version read from `Cargo.toml` and the packaging release (`1`). When bumping a release, keep the `Cargo.toml` version, `packaging/me.whynbnb.tuxlens.metainfo.xml` `<release>` entry and `packaging/arch/PKGBUILD` default in sync.
+- **CI.** `.github/workflows/release.yml` triggers on `v*` tags. The Ubuntu 24.04 job validates the desktop file and AppStream metadata, then builds the AppImage and `.deb`; the `archlinux:base-devel` container job builds the pacman package as a non-root user; the final job merges both artifact sets, regenerates `SHA256SUMS` and attaches everything to the GitHub Release. Building the `.deb` / AppImage on Ubuntu rather than Arch keeps their glibc requirement at the runner's baseline.
 
 Test suites cover wildcard matching, descendant expansion, hard exclusions, `any`-negation inclusion, group references and cycles, rule-library references and live updates, built-in categories, static groups, process-adding semantics (including duplicate leaves under negated roots), empty/negated groups, dangling references, search syntax and size parsing, JSON round-trips including camelCase node reference fields, persistence sanitization, settings serialization and preference resolution, KDE/GTK theme detection and locale fallback, `/proc` stat parsing, CPU delta math, disk filtering, classification examples and meminfo parsing.
 
@@ -351,7 +364,7 @@ The screenshots in `docs/` were produced with these hooks on KDE Wayland. `main.
 - **Why are dangling references vacuous?** Treating a missing group reference as an explicit condition would let `NOT (deleted group)` match every process after a deletion. Making missing references vacuous keeps deletions predictable and surfaces invalid nodes in summaries as “已失效的分组引用”.
 - **Why no composite user rules in the UI?** The data model supports `SavedRuleContent::Condition` (used by built-in categories), and group references already provide reusable boolean trees without a second nesting mechanism. A future UI could expose composite user rules without changing the schema.
 - **Why globals for theme and language?** Every view already rebuilds its element tree per frame from `theme::*()` getters and `i18n::tr` calls. A pair of process-wide atomics (active palette + active language) avoids threading a context object through hundreds of existing helpers and closures; a theme or language change simply swaps the atomics and notifies windows. The settings dialog previews both palettes through `theme::preview_palette` without changing the active one.
-- **Why a separate window instead of another modal?** The main window already layers modals, pickers and toasts; a real second GPUI window (`WindowKind::Dialog`, same `app_id = tuxlens` as the main window) keeps settings independent, lets the user see the main window recolor and retranslate live behind it, and is tracked by `TuxLensApp::settings_window` so the header button refocuses an existing dialog.
+- **Why a separate window instead of another modal?** The main window already layers modals, pickers and toasts; a real second GPUI window (`WindowKind::Dialog`, same `app_id = me.whynbnb.tuxlens` as the main window) keeps settings independent, lets the user see the main window recolor and retranslate live behind it, and is tracked by `TuxLensApp::settings_window` so the header button refocuses an existing dialog.
 - **UI language** — Simplified Chinese and English are first-class UI languages; unsupported system locales fall back to English. Built-in content switches live, while user-entered names stay as typed. Adding a language means extending `i18n::Language` and supplying a branch in `tr`/`tf!`; the current two-language helper keeps call sites compact.
 
 ## License

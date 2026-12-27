@@ -1,13 +1,17 @@
 [Desktop Entry]
 Type=Application
+Version=1.5
 Name=TuxLens
 Name[zh_CN]=TuxLens 资源洞察
+GenericName=Resource Viewer
+GenericName[zh_CN]=资源查看器
 Comment=Linux-only resource viewer with composable custom process groups
 Comment[zh_CN]=带自定义分组条件树的 Linux 专属资源查看器
 Exec=tuxlens
-Icon=tuxlens
+Icon=me.whynbnb.tuxlens
 Terminal=false
-Categories=System;Monitor;Utility;
+Categories=System;Monitor;
 Keywords=process;monitor;resource;group;rule;linux;
+Keywords[zh_CN]=进程;监控;资源;分组;规则;Linux;
 StartupNotify=true
-StartupWMClass=tuxlens
+StartupWMClass=me.whynbnb.tuxlens
