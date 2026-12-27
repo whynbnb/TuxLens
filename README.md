@@ -1,4 +1,10 @@
+<p align="center">
+  <img src="assets/tuxlens.png" alt="TuxLens icon" width="128" height="128">
+</p>
+
 # TuxLens
+
+> Vibe-coded (DeepSeek V4.1 Flash 1214 / OpenCode / HITL)
 
 **English** · [简体中文](README.zh-CN.md)
 
