@@ -14,7 +14,7 @@
 
 ![TuxLens main window](docs/main.png)
 
-> **Settings are built in.** Open the standalone settings dialog from the header (sliders icon) or with `Ctrl+,` to switch the **theme** (System / Dark / Light), the **UI language** (System / 简体中文 / English) and manage **custom rules**. Settings is organised into three tabs — Appearance, Language and Custom Rules (About is a separate dialog opened from the version chip in the footer). Changes apply live to every open window; preferences persist in `~/.config/tuxlens/settings.json` and rules in `~/.config/tuxlens/groups.json`. See [Documentation](#documentation) for the full manual.
+> **Settings are built in.** Open the standalone settings dialog from the header (sliders icon) or with `Ctrl+,` to switch the **theme** (System / Dark / Light), the **UI language** (System / 简体中文 / English), control whether unavailable pages are hidden automatically (on by default) and manage **custom rules**. Settings is organised into three tabs — Appearance, Language and Custom Rules (About is a separate dialog opened from the version chip in the footer). Changes apply live to every open window; preferences persist in `~/.config/tuxlens/settings.json` and rules in `~/.config/tuxlens/groups.json`. See [Documentation](#documentation) for the full manual.
 
 ## Highlights
 
@@ -28,7 +28,7 @@
 - **Custom groups** — dynamic `AND / OR / NOT` condition trees (up to 4 nested levels in the editor), 19 Linux-native rule kinds, read-only built-in rules plus reusable custom rules, group references with cycle protection, static members by executable identity, include-descendants with hard exclusions, and live previews.
 - **Rule library** — 17 built-in rules and user-defined named rules, managed in **Settings → Custom Rules**; edit a rule once and every group that references it updates immediately.
 - **Built-in categories** — System Core, Desktop Apps, User Services, Other Processes, evaluated by the same group engine used for custom groups.
-- **Settings & localization** — a standalone tabbed settings dialog (**Appearance**, **Language**, **Custom Rules**) with **System / Dark / Light** appearance (including a complete light palette), **System / 简体中文 / English** UI language, live switching across every open window, KDE / GTK / GNOME theme and locale detection, and persisted preferences.
+- **Settings & localization** — a standalone tabbed settings dialog (**Appearance**, **Language**, **Custom Rules**) with **System / Dark / Light** appearance (including a complete light palette), **System / 简体中文 / English** UI language, automatic hiding of unavailable hardware / service pages (on by default, toggleable in Appearance → Page visibility), live switching across every open window, KDE / GTK / GNOME theme and locale detection, and persisted preferences.
 - **About dialog** — the version chip in the settings footer opens a standalone About window with the app icon, version, feature summary, author, MIT license, tech stack, config directory and the upstream repository link ([github.com/whynbnb/TuxLens](https://github.com/whynbnb/TuxLens)), with open-in-browser and copy-link actions.
 - **Group overview** — counts, CPU / memory totals, condition summaries and top processes for every category and custom group.
 - **Add from details** — add a selected process to an existing group or create a new group prefilled for it.

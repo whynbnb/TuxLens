@@ -384,6 +384,7 @@ pub struct TuxLensApp {
     compact: bool,
     normal_window_size: Option<gpui::Size<gpui::Pixels>>,
     ui_language: Language,
+    auto_hide_pages: bool,
     language_dirty: bool,
     detail_pid: Arc<Mutex<Option<u32>>>,
     wake_tx: Sender<()>,
@@ -440,6 +441,7 @@ impl TuxLensApp {
             // globals. If the language changed, defer text-field placeholder
             // and picker updates to the next render, where a Window is
             // available. A theme-only change just repaints.
+            this.auto_hide_pages = this.settings.read(cx).auto_hide_unavailable();
             if i18n::language() != this.ui_language {
                 this.language_dirty = true;
                 this.search_error = None;
@@ -448,6 +450,7 @@ impl TuxLensApp {
             cx.notify();
         });
 
+        let settings_autohide = settings.read(cx).auto_hide_unavailable();
         let rules = cx.new(|_| RulesController::new(groups.clone(), saved_rules.clone()));
         let rules_sub = cx.observe(&rules, |this, rules, cx| {
             let latest = rules.read(cx).saved_rules().to_vec();
@@ -500,6 +503,7 @@ impl TuxLensApp {
             compact: false,
             normal_window_size: None,
             ui_language: i18n::language(),
+            auto_hide_pages: settings_autohide,
             language_dirty: false,
             detail_pid,
             wake_tx,
@@ -826,6 +830,53 @@ impl TuxLensApp {
         self.rows = rows.into_iter().map(|p| p.pid).collect();
         self.app_rows =
             apps::build_app_groups(&self.snapshot.processes, &self.app_index, &self.search);
+        self.ensure_available_view();
+    }
+
+    /// Whether a hardware page should be offered in the sidebar right now.
+    /// With automatic hiding enabled (the default), pages whose hardware is
+    /// absent are omitted; disabling the preference shows every page.
+    fn device_page_available(&self, page: DevicePage) -> bool {
+        if !self.auto_hide_pages {
+            return true;
+        }
+        let devices = &self.snapshot.devices;
+        match page {
+            DevicePage::Cpu | DevicePage::Memory => true,
+            DevicePage::Gpu => !devices.gpus.is_empty(),
+            DevicePage::Npu => !devices.npus.is_empty(),
+            DevicePage::Storage => !devices.disks.is_empty(),
+            DevicePage::Network => !devices.networks.is_empty(),
+            DevicePage::Battery => !devices.batteries.is_empty(),
+            DevicePage::Cooling => {
+                !devices.cpu.fans.is_empty() || !devices.cpu.temperatures.is_empty()
+            }
+        }
+    }
+
+    fn services_page_available(&self) -> bool {
+        !self.auto_hide_pages || crate::services::detect_manager().is_some()
+    }
+
+    /// If automatic hiding is on and the current page just became unavailable
+    /// (hardware disappeared, or the preference was switched on), fall back to
+    /// the Processor page or the process list.
+    fn ensure_available_view(&mut self) {
+        if !self.auto_hide_pages {
+            return;
+        }
+        if let MainView::Device(page) = self.view {
+            if !self.device_page_available(page) {
+                self.last_device = DevicePage::Cpu;
+                self.view = MainView::Device(DevicePage::Cpu);
+            }
+        }
+        if self.view == MainView::Services && !self.services_page_available() {
+            self.view = MainView::List;
+        }
+        if !self.device_page_available(self.last_device) {
+            self.last_device = DevicePage::Cpu;
+        }
     }
 
     fn on_snapshot(&mut self, snapshot: SystemSnapshot, cx: &mut Context<Self>) {
@@ -1097,6 +1148,13 @@ impl TuxLensApp {
     }
 
     fn set_view(&mut self, view: MainView, cx: &mut Context<Self>) {
+        let view = match view {
+            MainView::Device(page) if !self.device_page_available(page) => {
+                MainView::Device(DevicePage::Cpu)
+            }
+            MainView::Services if !self.services_page_available() => MainView::List,
+            other => other,
+        };
         if !matches!(view, MainView::Apps) {
             self.leave_app_detail();
         }
@@ -1112,6 +1170,9 @@ impl TuxLensApp {
     }
 
     fn select_device(&mut self, page: DevicePage, cx: &mut Context<Self>) {
+        if !self.device_page_available(page) {
+            return;
+        }
         self.leave_app_detail();
         self.last_device = page;
         self.view = MainView::Device(page);
@@ -1702,6 +1763,7 @@ impl TuxLensApp {
                     .child(services_meta),
             );
 
+        let show_services = self.services_page_available();
         body = body.child(
             div()
                 .flex()
@@ -1710,12 +1772,16 @@ impl TuxLensApp {
                 .child(section_caption(i18n::tr("总览", "Overview")))
                 .child(all_row)
                 .child(apps_row)
-                .child(services_row),
+                .when(show_services, |el| el.child(services_row)),
         );
 
         // --- Hardware pages -----------------------------------------------
         let mut device_rows = div().flex().flex_col().gap(px(3.));
-        for page in DevicePage::ALL {
+        let visible_pages: Vec<DevicePage> = DevicePage::ALL
+            .into_iter()
+            .filter(|page| self.device_page_available(*page))
+            .collect();
+        for page in visible_pages {
             let active = self.view == MainView::Device(page);
             let color = monitor::device_color(page);
             let meta = self.device_sidebar_meta(page);

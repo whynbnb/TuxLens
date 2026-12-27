@@ -229,17 +229,19 @@ Preferences file: `$XDG_CONFIG_HOME/tuxlens/settings.json` (fallback `~/.config/
 | `version` | number | Currently `1` | `1` |
 | `theme` | string | `"system"`, `"dark"`, `"light"` | `"system"` |
 | `language` | string | `"system"`, `"zh-CN"`, `"en"` (`zh`/`chinese` and `en-US`/`english` are accepted aliases) | `"system"` |
+| `autoHideUnavailable` | bool | Hide sidebar pages whose hardware / service manager is absent (battery, GPU, NPU, storage, network, cooling, services) | `true` |
 
 ```json
 {
   "version": 1,
   "theme": "system",
-  "language": "system"
+  "language": "system",
+  "autoHideUnavailable": true
 }
 ```
 
 - Missing fields are filled from `Settings::default()`; unknown fields are ignored. Corrupt JSON is logged and defaults are used, leaving the file untouched until the user next changes a preference.
-- `SettingsController::set_theme` / `set_language` update the in-memory preference, call `theme::set_appearance` / `i18n::set_language`, persist atomically, record any save error for the settings dialog, and notify observers. A theme-only change repaints; a language change additionally sets `language_dirty` in the main window so placeholders and pickers are rebuilt on the next render.
+- `SettingsController::set_theme` / `set_language` / `set_auto_hide_unavailable` update the in-memory preference, persist atomically, record any save error for the settings dialog, and notify observers. Theme and language setters also call `theme::set_appearance` / `i18n::set_language`. A theme-only change repaints; a language change additionally sets `language_dirty` in the main window so placeholders and pickers are rebuilt on the next render. The main window mirrors `auto_hide_unavailable` into `TuxLensApp::auto_hide_pages`; `device_page_available()` filters the sidebar hardware list (battery / GPU / NPU when the device list is empty, storage / network when no devices exist, cooling when neither fans nor temperature sensors are exposed) and `services_page_available()` hides Services when no systemd / OpenRC manager is detected. `rebuild_view()` calls `ensure_available_view()`, which falls back to the Processor page or the process list if the current page was just hidden; turning the preference off restores every page immediately.
 - System detection (`settings.rs`): KDE/Plasma uses the perceived luminance of `[Colors:Window] BackgroundNormal` in `kdeglobals` (or the `ColorScheme` name); other desktops probe `GTK_THEME`, GTK 3/4 `settings.ini`, GNOME `GSettings` (`color-scheme`, then `gtk-theme`), KDE config and `COLORFGBG`, in that order. Locale resolution follows GNU gettext precedence (`LC_ALL`, `LC_MESSAGES`, `LANG`, `LANGUAGE`), falls back to `plasma-localerc`, `/etc/locale.conf` and `/etc/default/locale` when no variables exist, supports `zh*` → Chinese and `en*`/`C`/`POSIX` → English, and sends unsupported locales to English. When nothing theme-related is detectable the original dark palette is used.
 - With **System** selected the polling task calls `refresh_system`; if the detected theme or locale changed, it updates the cached system values, re-applies runtime globals and notifies observers. Explicit Dark/Light/Chinese/English preferences ignore system changes but still update the System card descriptions.
 - Locale strings are never persisted for built-in content: `builtin_rules()` now builds a fresh `Vec<SavedRule>` on every call so built-in names, details and condition summaries follow the active language. `Choice` labels also store both languages, and `RuleKind`/`ProcessKind`/`ProcessCategory` labels resolve through `tr`. User-authored group, rule and member names are data and are left untouched. Starter groups are generated in whichever language is active when no groups file exists.

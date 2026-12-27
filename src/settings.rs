@@ -1,5 +1,5 @@
-//! User preferences: appearance (system / dark / light) and UI language
-//! (system / 简体中文 / English).
+//! User preferences: appearance (system / dark / light), UI language
+//! (system / 简体中文 / English) and automatic hiding of unavailable pages.
 //!
 //! Preferences live in `$XDG_CONFIG_HOME/tuxlens/settings.json`, separate from
 //! `groups.json`. `SettingsController` is a shared GPUI entity observed by the
@@ -164,6 +164,9 @@ pub struct Settings {
     pub version: u32,
     pub theme: ThemePreference,
     pub language: LanguagePreference,
+    /// Hide sidebar pages (battery, GPU, NPU, cooling, storage, network,
+    /// services) when the corresponding hardware / feature is unavailable.
+    pub auto_hide_unavailable: bool,
 }
 
 impl Default for Settings {
@@ -172,6 +175,7 @@ impl Default for Settings {
             version: SETTINGS_VERSION,
             theme: ThemePreference::System,
             language: LanguagePreference::System,
+            auto_hide_unavailable: true,
         }
     }
 }
@@ -624,6 +628,10 @@ impl SettingsController {
         self.prefs.language
     }
 
+    pub fn auto_hide_unavailable(&self) -> bool {
+        self.prefs.auto_hide_unavailable
+    }
+
     pub fn system_is_dark(&self) -> bool {
         self.system_dark
     }
@@ -664,6 +672,15 @@ impl SettingsController {
         cx.notify();
     }
 
+    pub fn set_auto_hide_unavailable(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.prefs.auto_hide_unavailable == enabled {
+            return;
+        }
+        self.prefs.auto_hide_unavailable = enabled;
+        self.persist();
+        cx.notify();
+    }
+
     fn persist(&mut self) {
         self.save_error = match save_settings(&self.prefs) {
             Ok(()) => None,
@@ -697,10 +714,12 @@ mod tests {
             version: 1,
             theme: ThemePreference::Light,
             language: LanguagePreference::English,
+            auto_hide_unavailable: false,
         };
         let json = serde_json::to_string(&settings).unwrap();
         assert!(json.contains("\"theme\":\"light\""));
         assert!(json.contains("\"language\":\"en\""));
+        assert!(json.contains("\"autoHideUnavailable\":false"));
         let back: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(back, settings);
 
@@ -708,10 +727,13 @@ mod tests {
             serde_json::from_str(r#"{"version":1,"theme":"dark","language":"zh-CN"}"#).unwrap();
         assert_eq!(zh.theme, ThemePreference::Dark);
         assert_eq!(zh.language, LanguagePreference::Chinese);
+        // Old settings files without the field default to hiding unavailable pages.
+        assert!(zh.auto_hide_unavailable);
 
         let defaults: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(defaults.theme, ThemePreference::System);
         assert_eq!(defaults.language, LanguagePreference::System);
+        assert!(defaults.auto_hide_unavailable);
     }
 
     #[test]

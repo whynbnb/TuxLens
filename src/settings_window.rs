@@ -228,8 +228,8 @@ impl SettingsWindow {
                             .text_size(px(11.5))
                             .text_color(theme::text_muted())
                             .child(i18n::tr(
-                                "外观、语言与自定义规则 · 更改会立即生效并自动保存",
-                                "Appearance, language & custom rules · changes apply and save instantly",
+                                "外观、语言、页面显示与自定义规则 · 更改会立即生效并自动保存",
+                                "Appearance, language, page visibility & custom rules · changes apply and save instantly",
                             )),
                     ),
             )
@@ -752,6 +752,7 @@ impl SettingsWindow {
         };
         let theme_badge = tf!("当前生效：{}", "Active: {}", resolved_theme_label);
         let save_error = controller.save_error().map(str::to_string);
+        let auto_hide = controller.auto_hide_unavailable();
         let config_label = display_settings_path(&settings_path());
 
         let appearance_section = div()
@@ -777,6 +778,135 @@ impl SettingsWindow {
                 ),
             );
 
+        let auto_hide_badge = if auto_hide {
+            tf!("自动隐藏：开启", "Auto-hide: on")
+        } else {
+            tf!("自动隐藏：关闭", "Auto-hide: off")
+        };
+        let auto_hide_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(11.))
+            .w_full()
+            .child(self.section_heading(
+                "box",
+                i18n::tr("页面显示", "Page visibility"),
+                i18n::tr(
+                    "没有对应硬件或能力时，自动隐藏侧栏中的相关页面",
+                    "Hide sidebar pages when the matching hardware or capability is absent",
+                ),
+                auto_hide_badge,
+                theme::blue(),
+            ))
+            .child(
+                div()
+                    .id("settings-auto-hide-pages")
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .w_full()
+                    .p(px(14.))
+                    .rounded(px(12.))
+                    .bg(theme::panel())
+                    .border_1()
+                    .border_color(theme::border_soft())
+                    .cursor_pointer()
+                    .hover(|style| {
+                        style
+                            .border_color(theme::blue().opacity(0.45))
+                            .bg(theme::surface().opacity(0.65))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let current = this.controller.read(cx).auto_hide_unavailable();
+                        this.controller.update(cx, |controller, cx| {
+                            controller.set_auto_hide_unavailable(!current, cx);
+                        });
+                    }))
+                    .child(icon_tile("box", theme::blue(), 32., 16.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text())
+                                    .child(i18n::tr(
+                                        "自动隐藏不可用的页面",
+                                        "Hide unavailable pages automatically",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .line_height(px(17.))
+                                    .text_color(theme::text_muted())
+                                    .child(i18n::tr(
+                                        "没有电池、GPU、NPU、风扇传感器、存储设备、网络接口或服务管理器时，隐藏侧栏中的对应页面；关闭后始终显示全部页面。",
+                                        "Hide sidebar pages when the matching battery, GPU, NPU, fan sensor, storage device, network interface or service manager is absent. Turn off to always show every page.",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if auto_hide {
+                                        theme::blue()
+                                    } else {
+                                        theme::text_muted()
+                                    })
+                                    .child(if auto_hide {
+                                        i18n::tr("已开启", "On")
+                                    } else {
+                                        i18n::tr("已关闭", "Off")
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .w(px(38.))
+                                    .h(px(22.))
+                                    .p(px(2.))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(if auto_hide {
+                                        theme::blue()
+                                    } else {
+                                        theme::border_strong()
+                                    })
+                                    .bg(if auto_hide {
+                                        theme::blue().opacity(0.85)
+                                    } else {
+                                        theme::surface_hi()
+                                    })
+                                    .when(auto_hide, |el| el.justify_end())
+                                    .child(
+                                        div()
+                                            .w(px(16.))
+                                            .h(px(16.))
+                                            .rounded_full()
+                                            .bg(if auto_hide {
+                                                theme::on_accent()
+                                            } else {
+                                                theme::text_muted()
+                                            }),
+                                    ),
+                            ),
+                    ),
+            );
+
         let mut content = div()
             .id("settings-scroll")
             .flex()
@@ -787,7 +917,8 @@ impl SettingsWindow {
             .overflow_y_scroll()
             .px(px(24.))
             .py(px(20.))
-            .child(appearance_section);
+            .child(appearance_section)
+            .child(auto_hide_section);
         if let Some(error) = self.render_save_error(save_error) {
             content = content.child(error);
         }
@@ -827,8 +958,8 @@ impl SettingsWindow {
                                     .line_height(px(16.))
                                     .text_color(theme::text_muted())
                                     .child(i18n::tr(
-                                        "外观主题与界面语言会立即应用到所有已打开窗口。",
-                                        "Appearance and language apply immediately to every open window.",
+                                        "外观主题、界面语言与页面显示设置会立即应用并保存到所有已打开窗口。",
+                                        "Appearance, language and page visibility apply and save immediately across every open window.",
                                     )),
                             ),
                     ),

@@ -229,17 +229,19 @@ docs/                  双语手册（本文件 + features）与截图
 | `version` | 数字 | 当前为 `1` | `1` |
 | `theme` | 字符串 | `"system"`、`"dark"`、`"light"` | `"system"` |
 | `language` | 字符串 | `"system"`、`"zh-CN"`、`"en"`（同时接受 `zh`/`chinese`、`en-US`/`english` 别名） | `"system"` |
+| `autoHideUnavailable` | 布尔 | 隐藏没有对应硬件 / 服务管理器的侧栏页面（电池、GPU、NPU、存储设备、网络、散热、系统服务） | `true` |
 
 ```json
 {
   "version": 1,
   "theme": "system",
-  "language": "system"
+  "language": "system",
+  "autoHideUnavailable": true
 }
 ```
 
 - 缺失字段由 `Settings::default()` 补齐，未知字段忽略。JSON 损坏时记录日志并改用默认值，在下一次修改偏好前不改动原文件。
-- `SettingsController::set_theme` / `set_language` 会更新内存中的偏好，调用 `theme::set_appearance` / `i18n::set_language`，原子落盘，记录保存错误供设置窗口显示，然后通知观察者。仅主题变化时只是重绘；语言变化时还会在主窗口标记 `language_dirty`，下一次渲染重建占位文本与选择器。
+- `SettingsController::set_theme` / `set_language` / `set_auto_hide_unavailable` 会更新内存中的偏好，原子落盘，记录保存错误供设置窗口显示，然后通知观察者。主题与语言 setter 还会调用 `theme::set_appearance` / `i18n::set_language`。仅主题变化时只是重绘；语言变化时还会在主窗口标记 `language_dirty`，下一次渲染重建占位文本与选择器。主窗口把 `auto_hide_unavailable` 镜像到 `TuxLensApp::auto_hide_pages`；`device_page_available()` 过滤侧栏硬件列表（电池 / GPU / NPU 在设备列表为空时隐藏，存储 / 网络无设备时隐藏，散热既无风扇也无温度传感器时隐藏），`services_page_available()` 在未检测到 systemd / OpenRC 时隐藏系统服务。`rebuild_view()` 会调用 `ensure_available_view()`，当前页面刚被隐藏时回退到处理器页或进程列表；关闭该偏好后所有页面立即恢复显示。
 - 系统检测（`settings.rs`）：KDE / Plasma 使用 `kdeglobals` 中 `[Colors:Window] BackgroundNormal` 的感知亮度（没有时看 `ColorScheme` 名称）；其他桌面依次探测 `GTK_THEME`、GTK 3/4 `settings.ini`、GNOME `GSettings`（先 `color-scheme` 再 `gtk-theme`）、KDE 配置和 `COLORFGBG`。区域设置遵循 GNU gettext 优先级（`LC_ALL`、`LC_MESSAGES`、`LANG`、`LANGUAGE`）；没有任何区域变量时读取 `plasma-localerc`、`/etc/locale.conf`、`/etc/default/locale`。`zh*` 解析为中文，`en*`/`C`/`POSIX` 解析为英文，不支持的语言回退英文。完全没有主题线索时沿用最初的深色调色板。
 - 选择 **跟随系统** 时，轮询任务调用 `refresh_system`；检测到的主题或语言变化后更新缓存的系统值、重新应用运行期全局状态并通知观察者。显式选择深色 / 浅色 / 中文 / 英文时不会跟随系统变化，但仍会刷新“跟随系统”卡片的当前值说明。
 - 内置内容不持久化具体语言：`builtin_rules()` 每次调用都重新构造 `Vec<SavedRule>`，因此内置规则名称、说明和条件摘要跟随当前语言。`Choice` 标签同时保存中英文，`RuleKind` / `ProcessKind` / `ProcessCategory` 的标签通过 `tr` 解析。用户创建的分组、规则与成员名称属于数据，不做改写。示例分组按“不存在分组文件”时的当前语言生成。

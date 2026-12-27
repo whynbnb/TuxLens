@@ -46,7 +46,7 @@ This is the complete user guide for TuxLens: what every screen does, how to buil
 | **Rule library** | 17 read-only built-in rules plus user-defined named rules, managed in **Settings → Custom Rules**; referenced rules update every group at once |
 | **Built-in categories** | System Core, Desktop Apps, User Services, Other Processes — evaluated by the same group engine |
 | **Group overview** | Per-category and per-group process counts, CPU / memory totals, condition summary, top processes, one-click jump into the filtered list |
-| **Settings** | Standalone tabbed dialog (**Appearance**, **Language**, **Custom Rules**) for **System / Dark / Light** theme, **System / 简体中文 / English** language and custom rules; applies live to every open window |
+| **Settings** | Standalone tabbed dialog (**Appearance**, **Language**, **Custom Rules**) for **System / Dark / Light** theme, **System / 简体中文 / English** language, automatic hiding of unavailable pages (on by default) and custom rules; applies live to every open window |
 | **About** | Standalone dialog opened from the version chip in the settings footer: app icon, version, feature summary, author, MIT license, tech stack, config directory and upstream repository link with open / copy actions |
 | **Persistence** | Groups and the rule library live in `~/.config/tuxlens/groups.json`; appearance and language live in `~/.config/tuxlens/settings.json` |
 
@@ -311,7 +311,7 @@ The window is divided into three tabs under the header — **外观 (Appearance)
 
 | Tab | Choices | Behavior |
 | --- | --- | --- |
-| **Appearance** | **System**, **Dark**, **Light** | Applies immediately to every open window, including the settings dialog itself and the main window behind it. Each card previews the actual palette. **System** shows the currently detected desktop appearance in its description. |
+| **Appearance** | **System**, **Dark**, **Light**; **页面显示 (Page visibility)** | Applies immediately to every open window, including the settings dialog itself and the main window behind it. Each card previews the actual palette. **System** shows the currently detected desktop appearance in its description. The same tab holds **自动隐藏不可用的页面 (Hide unavailable pages automatically)**, on by default, which hides sidebar pages whose hardware or service manager is absent (battery, GPU, NPU, storage, network, cooling, services). |
 | **Language** | **System**, **简体中文**, **English** | Applies immediately to every window, including window titles, built-in rule names and descriptions, built-in categories, condition summaries, validation errors, toasts and placeholders. The System card shows the currently resolved system language. |
 | **Custom Rules** | Built-in rules (read-only) and **My Rules** | Create, edit and delete custom rules in place; the editor is an overlay inside the settings window with rule-name, condition-type picker, value/choice input and current-snapshot preview. The main window updates memberships immediately. |
 
@@ -324,7 +324,7 @@ Details:
 - **Live language switching.** Static labels, formatted messages, summaries and built-in rules are re-evaluated on the next frame. If an editor, rule editor (in Settings or the main window) or option picker is open, its text and placeholders switch too; an open picker is rebuilt in place and keeps its filter text. Text typed into fields is never translated.
 - **Your data is not translated.** Names of custom groups, user rules and static members stay exactly as entered. Starter groups are created in the UI language active when the groups file is first created.
 - **Version & About.** The bottom-left footer shows the two-component version (`TuxLens 0.1`) and the active interface language. Clicking this chip opens the standalone **About** dialog (or brings its existing window to the front).
-- **Saving.** Appearance and language changes are written immediately to `$XDG_CONFIG_HOME/tuxlens/settings.json` (atomic temp-file + rename). A failed save is shown inline in the settings dialog while the in-memory change still applies. A corrupt settings file is ignored with a log message and defaults are used. Custom rules are saved immediately to `groups.json` alongside groups; save failures keep the rule editor open with an error. See [Internals § Settings](internals.md#settings-file) for the JSON schema.
+- **Saving.** Appearance, language and page-visibility changes are written immediately to `$XDG_CONFIG_HOME/tuxlens/settings.json` (atomic temp-file + rename). A failed save is shown inline in the settings dialog while the in-memory change still applies. A corrupt settings file is ignored with a log message and defaults are used. Custom rules are saved immediately to `groups.json` alongside groups; save failures keep the rule editor open with an error. See [Internals § Settings](internals.md#settings-file) for the JSON schema.
 
 ### 9.2 About dialog
 
@@ -351,6 +351,8 @@ The **应用 (Apps)** tab in the header (or **应用 / Apps** in the sidebar) ag
 ## 11. Hardware pages
 
 The sidebar **硬件 (Hardware)** section and the **系统 (System)** header tab open dedicated pages. The four global metric cards stay visible above every page; page contents scroll independently.
+
+By default, pages for hardware that is not present are hidden automatically: **Battery** without a battery, **GPU** / **NPU** without that device, **Storage** with no block devices, **Network** with no non-loopback interface, **Cooling & Fans** when neither fan nor temperature sensors are exposed, and **Services** when no systemd / OpenRC manager is detected. The **自动隐藏不可用的页面 (Hide unavailable pages automatically)** toggle lives in **Settings → Appearance → 页面显示 (Page visibility)** and is on by default; turn it off to always show every page (empty pages then explain what is missing).
 
 | Page | What it shows |
 | --- | --- |
