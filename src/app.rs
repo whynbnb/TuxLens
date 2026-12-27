@@ -1899,15 +1899,10 @@ impl TuxLensApp {
                     .h(px(70.))
                     .px(px(18.))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(36.))
-                            .h(px(36.))
+                        gpui::img("tuxlens.png")
+                            .size(px(38.))
                             .rounded(px(11.))
-                            .bg(gradient_bg(theme::accent(), theme::blue()))
-                            .child(icon("tuxlens", 23., theme::on_accent())),
+                            .flex_shrink_0(),
                     )
                     .child(
                         div()

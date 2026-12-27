@@ -233,9 +233,3 @@ pub fn core_bars(usages: &[f32], width: f32, height: f32, color: Hsla) -> AnyEle
         }))
         .into_any_element()
 }
-
-/// A soft vertical accent line used to mark active navigation rows.
-pub fn gradient_bg(from: Hsla, to: Hsla) -> gpui::Background {
-    use gpui::{linear_color_stop, linear_gradient};
-    linear_gradient(135., linear_color_stop(from, 0.), linear_color_stop(to, 1.)).into()
-}

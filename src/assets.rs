@@ -13,6 +13,7 @@ macro_rules! icons {
         impl AssetSource for Assets {
             fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
                 let bytes: Option<&'static [u8]> = match path {
+                    "tuxlens.png" => Some(include_bytes!("../assets/tuxlens.png").as_slice()),
                     $(concat!("icons/", $name, ".svg") => Some(include_bytes!(concat!("../assets/icons/", $name, ".svg")).as_slice()),)*
                     _ => None,
                 };
