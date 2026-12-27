@@ -8,7 +8,13 @@ ROOT_DIR="$(cd "$PACKAGING_DIR/.." && pwd)"
 
 APP_ID="me.whynbnb.tuxlens"
 BIN_NAME="tuxlens"
-VERSION="${VERSION:-$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n1)}"
+RAW_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT_DIR/Cargo.toml" | head -n1)"
+# Cargo requires three SemVer components, but TuxLens packages use the
+# two-component form (e.g. Cargo 0.1.0 -> package version 0.1).
+if [[ "$RAW_VERSION" =~ ^([0-9]+\.[0-9]+)\.0$ ]]; then
+    RAW_VERSION="${BASH_REMATCH[1]}"
+fi
+VERSION="${VERSION:-$RAW_VERSION}"
 PKGREL="${PKGREL:-1}"
 
 if [[ -z "$VERSION" ]]; then

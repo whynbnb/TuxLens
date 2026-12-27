@@ -3,7 +3,7 @@
 # stages the release binary and desktop files next to this file in a temporary
 # directory and substitutes pkgver/pkgrel/arch.
 pkgname=me.whynbnb.tuxlens
-pkgver=0.2.1
+pkgver=0.1
 pkgrel=1
 pkgdesc="Linux-only resource viewer with composable custom process groups"
 arch=('x86_64')
