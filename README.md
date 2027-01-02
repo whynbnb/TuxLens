@@ -54,6 +54,8 @@ Every node can be a **direct rule**, a **rule-library reference**, or a **group 
 
 Requirements: Linux (Wayland or X11), Rust with edition 2024 support (1.85+; developed on 1.103 nightly), `clang`, `cmake`, `pkg-config`, and the usual GPUI Linux libraries (`libxkbcommon`, `wayland`, `fontconfig`, `freetype2`, a Vulkan or EGL driver).
 
+> If the window is blank or transparent on X11 without hardware Vulkan (for example in some VMs or software-rendered sessions), see [Troubleshooting: blank/transparent window on X11 with software rendering](docs/troubleshooting.zh-CN.md).
+
 ```bash
 # Run from source
 cargo run

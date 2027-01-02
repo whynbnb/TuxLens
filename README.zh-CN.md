@@ -54,6 +54,8 @@
 
 环境要求：Linux（Wayland 或 X11）、支持 edition 2024 的 Rust（建议 1.85+；本项目在 1.103 nightly 上开发）、`clang`、`cmake`、`pkg-config`，以及 GPUI 在 Linux 上常用的图形与字体库（`libxkbcommon`、`wayland`、`fontconfig`、`freetype2`、Vulkan 或 EGL 驱动等）。
 
+> 如果在没有硬件 Vulkan 的 X11 环境（如部分虚拟机或软件渲染环境）中窗口空白/透明，见 [故障排查：X11 + 软件渲染下窗口空白/透明](docs/troubleshooting.zh-CN.md)。
+
 ```bash
 # 开发运行
 cargo run
